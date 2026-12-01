@@ -8,13 +8,17 @@ import io
 import wave
 from pathlib import Path
 
+import re
+from collections import Counter, defaultdict
+
 import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import FileResponse, JSONResponse, Response
+from starlette.responses import FileResponse, JSONResponse
 from starlette.routing import Route
 
 import azure_core as az
+import claude_cli as cc
 import db
 
 HERE = Path(__file__).resolve().parent
@@ -23,8 +27,19 @@ REC_ROOT = ROOT / "recordings"
 TTS_CACHE = db.DATA / "tts-cache"
 SPEEDS = {"1": "0%", "0.85": "-15%", "0.7": "-30%"}
 MIN_WORDS = 5  # câu trả lời tự do ít hơn số từ này -> "quá ngắn", không gửi Claude
+QA_MODES = ("script", "free")
 
 db.init()
+# Việc Claude dở dang từ lần chạy trước sẽ không bao giờ xong -> đánh dấu lỗi để giao diện hiện nút thử lại.
+db.exec_("UPDATE turns SET claude_status='error', claude=? WHERE claude_status='pending'", (db.js({"error": "App đã tắt giữa chừng."}),))
+db.exec_("UPDATE sessions SET report=json_set(report, '$.claude_status', 'error') WHERE json_extract(report, '$.claude_status')='pending'")
+_bg: set[asyncio.Task] = set()
+
+
+def spawn(coro) -> None:
+    task = asyncio.create_task(coro)
+    _bg.add(task)
+    task.add_done_callback(_bg.discard)
 
 
 def err(msg: str, code: int = 400) -> JSONResponse:
@@ -181,13 +196,163 @@ async def assess(request: Request):
     s = res["sentence"]
     short = not ref and len(res["recognized_text"].split()) < MIN_WORDS
     status = "too_short" if short else "ok"
+    want_claude = sess["mode"] in QA_MODES and not short
     tid = db.exec_(
         "INSERT INTO turns(session_id, q_idx, prompt, reference_text, recognized_text, azure, pron, accuracy, fluency,"
         " prosody, completeness, status, claude_status, wav, created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (sid, q_idx, prompt, ref or None, res["recognized_text"], db.js(res), s["pron_score"], s["accuracy"],
-         s["fluency"], s["prosody"], s["completeness"], status, "none", str(wav.relative_to(ROOT)), db.now()),
+         s["fluency"], s["prosody"], s["completeness"], status, "pending" if want_claude else "none",
+         str(wav.relative_to(ROOT)), db.now()),
     )
+    if want_claude:
+        spawn(claude_turn(tid))
     return JSONResponse(db.one("SELECT * FROM turns WHERE id=?", (tid,)))
+
+
+# ---------------------------------------------------------------- Claude chạy nền
+def bad_words(words: list[dict], n: int = 6) -> list[dict]:
+    ws = [w for w in words if w.get("accuracy") is not None and w["accuracy"] < 80 and w["error_type"] not in ("Omission", "Insertion")]
+    return sorted(ws, key=lambda w: w["accuracy"])[:n]
+
+
+async def claude_turn(tid: int) -> None:
+    t = db.one("SELECT * FROM turns WHERE id=?", (tid,))
+    try:
+        res = await cc.eval_turn(t["prompt"], t["recognized_text"], bad_words(t["azure"]["words"]))
+        db.exec_("UPDATE turns SET claude=?, claude_status='done' WHERE id=?", (db.js(res), tid))
+    except Exception as e:  # Claude lỗi gì cũng chỉ ảnh hưởng phần nhận xét, điểm Azure vẫn giữ
+        db.exec_("UPDATE turns SET claude=?, claude_status='error' WHERE id=?", (db.js({"error": str(e)[:300]}), tid))
+
+
+@handle
+async def turn_retry(request: Request):
+    tid = int(request.path_params["id"])
+    t = db.one("SELECT t.status, s.mode FROM turns t JOIN sessions s ON s.id=t.session_id WHERE t.id=?", (tid,))
+    if not t or t["status"] != "ok" or t["mode"] not in QA_MODES:
+        raise az.FriendlyError("Lượt này không cần Claude chấm.")
+    db.exec_("UPDATE turns SET claude_status='pending', claude=NULL WHERE id=?", (tid,))
+    spawn(claude_turn(tid))
+    return JSONResponse({"ok": True})
+
+
+@handle
+async def gen_questions(request: Request):
+    d = await body_json(request)
+    topic, level, n = d.get("topic"), d.get("level"), int(d.get("count") or 5)
+    if topic not in cc.TOPICS or level not in cc.LEVELS or n not in (5, 10, 15):
+        raise az.FriendlyError("Chủ đề, mức độ hoặc số câu không hợp lệ.")
+    try:
+        qs = await cc.gen_questions(topic, n, level, str(d.get("notes") or "")[:500])
+    except cc.ClaudeError as e:
+        raise az.FriendlyError(f"Claude chưa soạn được câu hỏi: {e} Bấm lại để thử.") from None
+    return JSONResponse({"questions": qs})
+
+
+@handle
+async def followup(request: Request):
+    d = await body_json(request)
+    sess = db.one("SELECT * FROM sessions WHERE id=?", (int(d.get("session_id") or 0),))
+    if not sess:
+        raise az.FriendlyError("Không thấy buổi luyện.")
+    st = sess["settings"] or {}
+    try:
+        q = await cc.followup(st.get("topic", ""), st.get("level", "medium"), st.get("notes", ""),
+                              str(d.get("question"))[:500], str(d.get("answer"))[:3000], str(d.get("planned"))[:500])
+    except cc.ClaudeError as e:
+        raise az.FriendlyError(str(e)) from None
+    return JSONResponse({"question": q})
+
+
+# ---------------------------------------------------------------- tổng kết buổi
+def avg(xs) -> float | None:
+    xs = [x for x in xs if x is not None]
+    return round(sum(xs) / len(xs), 1) if xs else None
+
+
+def final_turns(turns: list[dict]) -> list[dict]:
+    """Mỗi câu lấy lượt cuối cùng hợp lệ (nói lại thì lấy lần sau)."""
+    by: dict[int, dict] = {}
+    for t in turns:
+        if t["status"] == "ok" or by.get(t["q_idx"], {}).get("status") != "ok":
+            by[t["q_idx"]] = t
+    return [by[k] for k in sorted(by)]
+
+
+def lang_score(t: dict) -> float | None:
+    c = t.get("claude") or {}
+    return avg([c.get(k) for k in ("grammar", "vocab", "content")]) if t["claude_status"] == "done" else None
+
+
+def turn_score(t: dict) -> float | None:
+    lang = lang_score(t)
+    return round(0.5 * t["pron"] + 0.5 * lang, 1) if lang is not None and t["pron"] is not None else t["pron"]
+
+
+def phoneme_errors(turns: list[dict], n: int = 3) -> list[dict]:
+    cnt, ex = Counter(), defaultdict(list)
+    for t in turns:
+        for w in bad_words((t.get("azure") or {}).get("words", []), 99):
+            for p in w["bad_phonemes"]:
+                cnt[p["ipa"]] += 1
+                if w["word"] not in ex[p["ipa"]]:
+                    ex[p["ipa"]].append(w["word"])
+    return [{"ipa": k, "count": c, "words": ex[k][:4]} for k, c in cnt.most_common(n)]
+
+
+def local_report(sess: dict, turns: list[dict]) -> dict:
+    ok = [t for t in final_turns(turns) if t["status"] == "ok"]
+    qa = sess["mode"] in QA_MODES
+    a = {k: avg([t[k] for t in ok]) for k in ("pron", "accuracy", "fluency", "prosody", "completeness")}
+    for k in ("grammar", "vocab", "content"):
+        a[k] = avg([t["claude"].get(k) for t in ok if t["claude_status"] == "done"])
+    lang = avg([a["grammar"], a["vocab"], a["content"]]) if qa else None
+    a["lang"] = lang
+    if qa:
+        formula = "Điểm buổi = 50% Phát âm (điểm tổng Azure trung bình) + 50% Ngôn ngữ (trung bình ngữ pháp, từ vựng, nội dung của Claude)"
+        if lang is None:
+            formula += ". Chưa có điểm Claude nên tạm chỉ tính phát âm."
+    else:
+        formula = "Điểm buổi = điểm tổng phát âm Azure trung bình các câu"
+    score = round(0.5 * a["pron"] + 0.5 * lang, 1) if lang is not None and a["pron"] is not None else a["pron"]
+    scored = sorted((t for t in ok if turn_score(t) is not None), key=turn_score)
+    brief = lambda t: {"q_idx": t["q_idx"], "prompt": t["prompt"], "score": turn_score(t)}
+    grammar = [f"{e.get('wrong')} → {e.get('right')}" for t in ok if t["claude_status"] == "done" for e in t["claude"].get("errors", [])]
+    return {
+        "score": score, "formula": formula, "avg": a, "n_items": len(sess["items"] or []), "n_done": len(ok),
+        "best": brief(scored[-1]) if scored else None, "worst": brief(scored[0]) if len(scored) > 1 else None,
+        "pron_errors": phoneme_errors(ok), "grammar_local": grammar[:3],
+    }
+
+
+async def claude_report(sid: int) -> None:
+    for _ in range(75):  # chờ các nhận xét từng câu xong (tối đa ~150 giây)
+        if not db.one("SELECT 1 FROM turns WHERE session_id=? AND claude_status='pending'", (sid,)):
+            break
+        await asyncio.sleep(2)
+    s = session_full(sid)
+    rep = local_report(s, s["turns"])
+    ok = [t for t in final_turns(s["turns"]) if t["status"] == "ok"]
+    try:
+        rep["claude"] = await cc.summarize(ok)
+        rep["claude_status"] = "done"
+    except Exception as e:
+        rep["claude"], rep["claude_status"] = {"error": str(e)[:300]}, "error"
+    db.exec_("UPDATE sessions SET report=? WHERE id=?", (db.js(rep), sid))
+
+
+@handle
+async def session_finish(request: Request):
+    sid = int(request.path_params["id"])
+    s = session_full(sid)
+    if not s:
+        raise az.FriendlyError("Không thấy buổi luyện.")
+    rep = local_report(s, s["turns"])
+    has_ok = any(t["status"] == "ok" for t in s["turns"])
+    rep["claude_status"] = "pending" if s["mode"] in QA_MODES and has_ok else "none"
+    db.exec_("UPDATE sessions SET report=?, finished=? WHERE id=?", (db.js(rep), db.now(), sid))
+    if rep["claude_status"] == "pending":
+        spawn(claude_report(sid))
+    return JSONResponse(session_full(sid))
 
 
 async def recording(request: Request):
@@ -208,8 +373,12 @@ routes = [
     Route("/api/sets/{id:int}", sets_item, methods=["PUT", "DELETE"]),
     Route("/api/sessions", session_create, methods=["POST"]),
     Route("/api/sessions/{id:int}", session_get),
+    Route("/api/sessions/{id:int}/finish", session_finish, methods=["POST"]),
     Route("/api/turns/{id:int}", turn_get),
+    Route("/api/turns/{id:int}/claude", turn_retry, methods=["POST"]),
     Route("/api/assess", assess, methods=["POST"]),
+    Route("/api/questions", gen_questions, methods=["POST"]),
+    Route("/api/followup", followup, methods=["POST"]),
     Route("/api/recording/{id:int}", recording),
 ]
 app = Starlette(routes=routes)

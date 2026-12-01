@@ -264,6 +264,34 @@ function openSetup(mode) {
 }
 function setupError(e) { $("#setupErr").innerHTML = e ? `<div class="err">${esc(e.message || e)}</div>` : ""; }
 
+// --- chế độ 2: Claude sinh câu hỏi theo chủ đề
+const TOPICS = { job: "Phỏng vấn xin việc", ai: "AI và công nghệ", salary: "Thương lượng lương", free: "Trao đổi tự do" };
+SETUP.free = body => {
+  const opt = o => Object.entries(o).map(([k, v]) => `<option value="${k}">${v}</option>`).join("");
+  body.innerHTML = `
+    <div class="row"><label>Chủ đề</label><select id="frTopic">${opt(TOPICS)}</select>
+      <label>Số câu</label><select id="frCount">${opt({ 5: 5, 10: 10, 15: 15 })}</select>
+      <label>Mức độ</label><select id="frLevel">${opt({ easy: "Dễ", medium: "Vừa", hard: "Khó" })}</select></div>
+    <div class="row"><label>Ghi chú</label><input id="frNotes" style="flex:1" placeholder="Ví dụ: vị trí marketing, cấp trưởng phòng"></div>
+    <div class="row"><label><input type="checkbox" id="frFollow"> Hỏi nối tiếp</label>
+      <span class="mute small">Câu kế tiếp do Claude viết lại dựa trên câu anh vừa trả lời (chờ quá 15 giây thì dùng câu soạn sẵn).</span></div>
+    <div class="row"><button class="big" id="frStart">Soạn câu hỏi và bắt đầu</button><span id="frWait"></span></div>`;
+  $("#frLevel").value = "medium";
+  $("#frNotes").value = store.get("frNotes", "");
+  $("#frStart").onclick = async () => {
+    const st = { topic: $("#frTopic").value, count: +$("#frCount").value, level: $("#frLevel").value,
+                 notes: $("#frNotes").value.trim(), followup: $("#frFollow").checked };
+    store.set("frNotes", st.notes);
+    $("#frStart").disabled = true; setupError();
+    $("#frWait").innerHTML = `<span class="spin"></span> Claude đang soạn ${st.count} câu hỏi (khoảng 20 giây)...`;
+    try {
+      const { questions } = await api("/api/questions", { method: "POST", json: st });
+      await startSession("free", questions, TOPICS[st.topic] + (st.notes ? " · " + st.notes : ""), st);
+    } catch (e) { setupError(e); }
+    $("#frStart").disabled = false; $("#frWait").innerHTML = "";
+  };
+};
+
 // --- chế độ 1: bộ câu hỏi
 SETUP.script = async body => {
   const sets = await api("/api/sets");
@@ -309,10 +337,10 @@ SETUP.script = async body => {
 };
 
 // ------------------------------------------------------------ chạy buổi luyện
-const S = { sess: null, items: [], idx: 0 };
+const S = { sess: null, items: [], planned: [], idx: 0, followups: {} };
 async function startSession(mode, items, topic, settings = {}) {
   const { id } = await api("/api/sessions", { method: "POST", json: { mode, items, topic, settings } });
-  Object.assign(S, { sess: { id, mode, topic, settings }, items, idx: 0 });
+  Object.assign(S, { sess: { id, mode, topic, settings }, items: [...items], planned: items, idx: 0, followups: {} });
   $("#turns").innerHTML = ""; $("#report").innerHTML = "";
   $("#runTitle").textContent = MODES[mode].name + (topic ? " · " + topic : "");
   show("run");
@@ -363,20 +391,90 @@ async function doRecord() {
     $("#status").innerHTML = warn;
     renderTurn(turn);
     if (turn.status === "too_short") showError("Câu trả lời quá ngắn (dưới 5 từ). Mời anh nói lại đầy đủ hơn.");
+    else {
+      maybeFollowup(qIdx, prompt, turn.recognized_text);
+      if (qIdx === S.items.length - 1) $("#status").insertAdjacentHTML("beforeend", `<div class="warnbox">Đã hết câu. Bấm "Kết thúc và tổng kết" để xem báo cáo.</div>`);
+    }
   } catch (e) { showError(e.message); $("#status").insertAdjacentHTML("beforeend", warn); }
   refreshUsage();
 }
 
+// ------------------------------------------------------------ hỏi nối tiếp (chế độ 2)
+function maybeFollowup(qIdx, question, answer) {
+  if (S.sess.mode !== "free" || !S.sess.settings.followup || qIdx >= S.items.length - 1) return;
+  const planned = S.planned[qIdx + 1];
+  const started = Date.now();
+  const p = api("/api/followup", { method: "POST", json: { session_id: S.sess.id, question, answer, planned } })
+    .then(d => { if (S.followups[qIdx + 1] === f) S.items[qIdx + 1] = d.question; })
+    .catch(() => {});  // lỗi thì dùng câu đã sinh sẵn
+  const f = { p, started };
+  S.followups[qIdx + 1] = f;
+}
+async function goNext() {
+  if (Rec.active || S.idx >= S.items.length - 1) return;
+  const f = S.followups[S.idx + 1];
+  if (f) {
+    const left = 15000 - (Date.now() - f.started);
+    if (left > 0) {
+      $("#status").innerHTML = `<span class="spin"></span> Claude đang viết câu hỏi nối tiếp (tối đa ${Math.ceil(left / 1000)} giây)...`;
+      $("#btnNext").disabled = true;
+      await Promise.race([f.p, new Promise(r => setTimeout(r, left))]);
+    }
+    delete S.followups[S.idx + 1];  // quá 15 giây thì dùng câu sinh sẵn, kết quả về muộn bị bỏ
+  }
+  showItem(S.idx + 1);
+}
+
+// ------------------------------------------------------------ tổng kết
+function reportHtml(s) {
+  const r = s.report, a = r.avg;
+  const qa = MODES[s.mode].engine === "qa";
+  const rowsAz = [["Điểm tổng phát âm", a.pron], ["Chính xác", a.accuracy], ["Trôi chảy", a.fluency], ["Ngữ điệu", a.prosody], ["Đầy đủ", a.completeness]]
+    .filter(x => x[1] != null).map(x => scoreRow(...x)).join("");
+  const rowsCl = qa ? [["Ngữ pháp", a.grammar], ["Từ vựng, độ tự nhiên", a.vocab], ["Nội dung", a.content]].map(x => scoreRow(...x)).join("") : "";
+  const c = r.claude || {};
+  const grammar = r.claude_status === "done" ? c.top_grammar : r.grammar_local;
+  let claudePart = "";
+  if (r.claude_status === "pending") claudePart = `<div class="mute"><span class="spin"></span> Claude đang viết nhận xét tổng thể...</div>`;
+  else if (r.claude_status === "done") claudePart = `<b>Nhận xét tổng thể (Claude)</b><div>${esc(c.overall)}</div>
+      <b>Buổi sau nên luyện</b><ul class="tight">${c.next_steps.map(x => `<li>${esc(x)}</li>`).join("")}</ul>`;
+  else if (r.claude_status === "error") claudePart = `<div class="mute">Chưa có nhận xét tổng thể của Claude (${esc(c.error || "lỗi")}). Phần điểm ở trên vẫn đúng.</div>`;
+  return `<div class="card"><h2 style="margin:0 0 4px">Tổng kết buổi: <span class="c-${cls(r.score)}">${fmt(r.score)}</span>/100</h2>
+    <div class="mute small">${esc(r.formula)} · Đã làm ${r.n_done}/${r.n_items} câu</div>
+    <div class="scores" style="margin-top:10px"><div class="group"><h4>Phát âm (Azure)</h4>${rowsAz}</div>
+      ${qa ? `<div class="group"><h4>Ngôn ngữ (Claude)</h4>${rowsCl}</div>` : ""}</div>
+    ${r.best ? `<p><b>Câu mạnh nhất:</b> ${esc(r.best.prompt)} <span class="c-ok">(${fmt(r.best.score)})</span>` : ""}
+    ${r.worst ? `<br><b>Câu yếu nhất:</b> ${esc(r.worst.prompt)} <span class="c-bad">(${fmt(r.worst.score)})</span></p>` : ""}
+    ${r.pron_errors.length ? `<b>Lỗi phát âm lặp lại nhiều nhất</b><ul class="tight">${r.pron_errors.map(p => `<li>/${esc(p.ipa)}/ sai ${p.count} lần, trong: ${p.words.map(esc).join(", ")}</li>`).join("")}</ul>` : ""}
+    ${qa && grammar && grammar.length ? `<b>Lỗi ngữ pháp lặp lại nhiều nhất</b><ul class="tight">${grammar.map(x => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
+    ${claudePart}</div>`;
+}
+function renderReport(s, box) {
+  if (!document.body.contains(box)) return;
+  box.innerHTML = reportHtml(s);
+  if (s.report.claude_status === "pending") setTimeout(async () => {
+    try { renderReport(await api("/api/sessions/" + s.id), box); } catch { setTimeout(() => renderReport(s, box), 3000); }
+  }, 3000);
+}
+async function finishSession() {
+  if (Rec.active) Rec.stopNow = true;
+  try {
+    const s = await api(`/api/sessions/${S.sess.id}/finish`, { method: "POST" });
+    renderReport(s, $("#report"));
+    $("#report").scrollIntoView({ behavior: "smooth" });
+  } catch (e) { showError(e.message); }
+}
+
 // ------------------------------------------------------------ thẻ kết quả một lượt
 function scoreRow(label, v) { return `<div class="sc"><span>${label}</span><b class="c-${cls(v)}">${fmt(v)}</b></div>`; }
-function wordsHtml(words) {
+function wordsHtml(words, qa) {
   return `<div class="words">${(words || []).map(w => {
     const et = w.error_type && w.error_type !== "None" ? w.error_type : "";
     const ph = (w.bad_phonemes || []).map(p => `/${p.ipa}/ ${Math.round(p.score)}`).join(", ");
     const tip = `${w.word}: ${fmt(w.accuracy)}${et ? " · " + et : ""}${ph ? " · âm kém: " + ph : ""}`;
     return `<span class="w ${et === "Omission" || et === "Insertion" ? et : cls(w.accuracy)}" title="${esc(tip)}">${esc(w.word)}</span>`;
   }).join(" ")}</div>
-  <div class="legend">Xanh ≥ 80 · Vàng 60–79 · Đỏ &lt; 60${isQA() ? "" : " · gạch ngang = bỏ sót · viền đứt = chèn thêm"} · Rê chuột vào từ để xem âm sai</div>`;
+  <div class="legend">Xanh ≥ 80 · Vàng 60–79 · Đỏ &lt; 60${qa ? "" : " · gạch ngang = bỏ sót · viền đứt = chèn thêm"} · Rê chuột vào từ để xem âm sai</div>`;
 }
 function badWordsHtml(words) {
   const bad = (words || []).filter(w => (w.accuracy ?? 100) < 80 && w.error_type !== "Omission" && w.error_type !== "Insertion")
@@ -395,7 +493,8 @@ function turnCardHtml(t, showActions = true) {
       <div class="group claude">${claudeHtml(t)}</div>
     </div>
     <h4 style="margin:12px 0 4px">${isQAmode(t) ? "Anh đã nói" : "Câu mẫu, tô theo cách anh đọc"}</h4>
-    ${wordsHtml(a.words)}${badWordsHtml(a.words)}
+    ${wordsHtml(a.words, isQAmode(t))}${badWordsHtml(a.words)}${claudeDetailHtml(t)}
+    ${!showActions && t.wav ? `<div class="row"><button class="btn" data-act="mine">▶ Nghe bản ghi của mình</button><button class="btn" data-act="q">🔊 Nghe ${isQAmode(t) ? "câu hỏi" : "câu mẫu"}</button>${t.claude && t.claude.corrected ? `<button class="btn" data-act="fix">🔊 Nghe câu sửa</button>` : ""}</div>` : ""}
     ${showActions ? `<div class="row">
       <button class="btn" data-act="q">🔊 Nghe lại ${isQAmode(t) ? "câu hỏi" : "câu mẫu"}</button>
       ${t.wav ? `<button class="btn" data-act="mine">▶ Nghe giọng mình</button>` : ""}
@@ -404,24 +503,47 @@ function turnCardHtml(t, showActions = true) {
 }
 function isQAmode(t) { return !t.reference_text; }
 function claudeHtml(t) {
-  if (!isQAmode(t)) return `<h4>Ngôn ngữ (Claude)</h4><div class="mute small">Chế độ đọc theo câu mẫu chỉ chấm phát âm.</div>`;
-  return `<h4>Ngôn ngữ (Claude)</h4><div class="mute small">Chưa có nhận xét của Claude.</div>`;
+  const h = `<h4>Ngôn ngữ (Claude)</h4>`;
+  if (!isQAmode(t)) return h + `<div class="mute small">Chế độ đọc theo câu mẫu chỉ chấm phát âm.</div>`;
+  if (t.status === "too_short") return h + `<div class="mute small">Câu quá ngắn nên không gửi Claude.</div>`;
+  if (t.claude_status === "pending") return h + `<div class="mute small"><span class="spin"></span> Claude đang nhận xét... anh cứ sang câu tiếp.</div>`;
+  if (t.claude_status !== "done") return h + `<div class="mute small">Chưa có nhận xét của Claude.${t.claude && t.claude.error ? " (" + esc(t.claude.error) + ")" : ""}</div>
+    <button class="btn" data-act="retry">↻ Thử lại</button>`;
+  const c = t.claude;
+  return h + scoreRow("Ngữ pháp", c.grammar) + scoreRow("Từ vựng, độ tự nhiên", c.vocab) + scoreRow("Nội dung", c.content);
 }
-function renderTurn(t) {
+function claudeDetailHtml(t) {
+  if (t.claude_status !== "done") return "";
+  const c = t.claude;
+  return `<div class="group" style="margin-top:12px">
+    ${c.errors.length ? `<b>Lỗi ngữ pháp, diễn đạt</b><ul class="tight">${c.errors.map(e => `<li><s class="c-bad">${esc(e.wrong)}</s> → <b class="c-ok">${esc(e.right)}</b> <span class="mute">${esc(e.note)}</span></li>`).join("")}</ul>` : `<div class="c-ok">Không có lỗi ngữ pháp đáng kể.</div>`}
+    <b>Câu sửa tự nhiên</b><div style="margin:2px 0 8px">${esc(c.corrected)}</div>
+    ${c.pron_tips.length ? `<b>Mẹo phát âm</b><ul class="tight">${c.pron_tips.map(p => `<li><b>${esc(p.word)}</b> ${esc(p.ipa)}: ${esc(p.tip)}</li>`).join("")}</ul>` : ""}
+    ${c.comment ? `<b>Nội dung</b><div>${esc(c.comment)}</div>` : ""}</div>`;
+}
+function renderTurn(t, box = $("#turns"), showActions = true) {
   let el = document.getElementById("turn-" + t.id);
   if (!el) {
     el = document.createElement("div");
     el.className = "card"; el.id = "turn-" + t.id;
-    $("#turns").prepend(el);
+    box.prepend(el);
   }
-  el.innerHTML = turnCardHtml(t);
-  el.querySelectorAll("[data-act]").forEach(b => b.onclick = () => {
+  el.innerHTML = turnCardHtml(t, showActions);
+  el.querySelectorAll("[data-act]").forEach(b => b.onclick = async () => {
     const act = b.dataset.act;
     if (act === "q") playTTS(t.prompt);
     else if (act === "fix") playTTS(t.claude.corrected);
     else if (act === "mine") playUrl("/api/recording/" + t.id);
     else if (act === "again") { showItem(t.q_idx, false); window.scrollTo({ top: 0, behavior: "smooth" }); doRecord(); }
+    else if (act === "retry") {
+      try { await api(`/api/turns/${t.id}/claude`, { method: "POST" }); renderTurn({ ...t, claude_status: "pending" }, box, showActions); }
+      catch (e) { alert(e.message); }
+    }
   });
+  if (t.claude_status === "pending") setTimeout(async () => {
+    if (!document.body.contains(el)) return;
+    try { renderTurn(await api("/api/turns/" + t.id), box, showActions); } catch { setTimeout(() => renderTurn(t, box, showActions), 3000); }
+  }, 2500);
 }
 
 // ------------------------------------------------------------ nút
@@ -429,9 +551,9 @@ $("#btnRec").onclick = doRecord;
 $("#btnListen").onclick = () => playTTS(curText());
 $("#btnSlow85").onclick = () => playTTS(curText(), "0.85");
 $("#btnSlow70").onclick = () => playTTS(curText(), "0.7");
-$("#btnNext").onclick = () => { if (!Rec.active && S.idx < S.items.length - 1) showItem(S.idx + 1); };
+$("#btnNext").onclick = goNext;
 $("#btnQuit").onclick = () => { if (Rec.active) Rec.stopNow = true; Player.audio.pause(); show("home"); };
-$("#btnFinish").onclick = () => { $("#report").innerHTML = `<div class="card mute">Phần tổng kết đang được làm.</div>`; };
+$("#btnFinish").onclick = finishSession;
 document.querySelectorAll("nav button").forEach(b => b.onclick = () => {
   document.querySelectorAll("nav button").forEach(x => x.classList.toggle("on", x === b));
   for (const t of ["practice", "history", "progress"]) $("#tab-" + t).classList.toggle("hidden", t !== b.dataset.tab);
