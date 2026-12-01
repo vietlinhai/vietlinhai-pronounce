@@ -10,6 +10,10 @@ import azure_core as az
 sys.stdout.reconfigure(encoding="utf-8")
 SENT = "I have five years of experience writing content for technology startups."
 
+W = lambda w, e="None": {"word": w, "accuracy": 90, "error_type": e, "bad_phonemes": []}
+ws, comp = az.align_miscue("Thanks for having me, Renat.", [W("thanks"), W("for"), W("having"), W("me"), W("today")])
+assert [(w["word"], w["error_type"]) for w in ws][-2:] == [("today", "Insertion"), ("renat", "Omission")] and comp == 80.0, ws
+
 c = TestClient(webapp.app)
 assert c.get("/").status_code == 200
 sid = c.post("/api/sessions", json={"mode": "script", "items": ["Tell me about yourself."]}).json()["id"]

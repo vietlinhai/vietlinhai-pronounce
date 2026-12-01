@@ -260,7 +260,7 @@ function openSetup(mode) {
   box.innerHTML = `<div class="card"><div class="row"><h2 style="margin:0">${MODES[mode].name}</h2><span style="margin-left:auto"></span>
     <button class="btn" id="setupBack">← Chọn chế độ khác</button></div><div id="setupBody"></div><div id="setupErr"></div></div>`;
   $("#setupBack").onclick = () => show("home");
-  (SETUP[mode] || (b => b.innerHTML = `<p class="mute">Chế độ này đang được làm.</p>`))($("#setupBody"));
+  Promise.resolve().then(() => SETUP[mode]($("#setupBody"))).catch(setupError);
 }
 function setupError(e) { $("#setupErr").innerHTML = e ? `<div class="err">${esc(e.message || e)}</div>` : ""; }
 
@@ -289,6 +289,74 @@ SETUP.free = body => {
       await startSession("free", questions, TOPICS[st.topic] + (st.notes ? " · " + st.notes : ""), st);
     } catch (e) { setupError(e); }
     $("#frStart").disabled = false; $("#frWait").innerHTML = "";
+  };
+};
+
+// --- chế độ 3: nhại giọng
+SETUP.shadow = body => {
+  body.innerHTML = `<p class="mute">Dán các câu cần luyện, mỗi dòng một câu. App đọc mẫu, anh đọc theo; Azure chấm theo câu mẫu và báo từ bỏ sót, đọc sai, chèn thêm.</p>
+    <textarea id="shText" placeholder="I'd love to tell you about my latest project.&#10;Thanks for having me, Renat. I'll keep it short."></textarea>
+    <div class="row"><button class="big" id="shStart">Bắt đầu</button></div>`;
+  $("#shText").value = store.get("shText", "");
+  $("#shStart").onclick = () => {
+    const lines = $("#shText").value.split("\n").map(s => s.trim()).filter(Boolean);
+    if (!lines.length) return setupError("Chưa có câu nào.");
+    store.set("shText", $("#shText").value);
+    startSession("shadow", lines, "", {}).catch(setupError);
+  };
+};
+
+// --- chế độ 4: từ hay sai (lấy từ lịch sử, Claude viết câu ngắn)
+SETUP.words = async body => {
+  const ws = await api("/api/weak-words?n=12");
+  if (!ws.length) { body.innerHTML = `<p class="mute">Chưa có từ nào đọc sai trong lịch sử (accuracy dưới 80). Luyện vài buổi ở chế độ khác trước.</p>`; return; }
+  body.innerHTML = `<p class="mute">Các từ anh đọc sai nhiều nhất (bỏ chọn từ không muốn luyện). Mỗi từ: đọc riêng từ, rồi đọc một câu ngắn chứa từ đó.</p>
+    <div class="row">${ws.map(w => `<label style="font-weight:400"><input type="checkbox" value="${esc(w.word)}" checked> <b>${esc(w.word)}</b> <span class="mute small">sai ${w.count} lần</span></label>`).join("")}</div>
+    <div class="row"><button class="big" id="wdStart">Bắt đầu</button><span id="wdWait"></span></div>`;
+  $("#wdStart").onclick = async () => {
+    const words = [...body.querySelectorAll("input:checked")].map(x => x.value);
+    if (!words.length) return setupError("Chọn ít nhất một từ.");
+    $("#wdStart").disabled = true; setupError();
+    $("#wdWait").innerHTML = `<span class="spin"></span> Claude đang viết câu ví dụ...`;
+    let items = [];
+    try {
+      const { items: its } = await api("/api/word-sentences", { method: "POST", json: { words } });
+      const sent = Object.fromEntries(its.map(i => [i.word.toLowerCase(), i.sentence]));
+      for (const w of words) { items.push(w); if (sent[w]) items.push(sent[w]); }
+    } catch (e) {
+      items = words;
+      alert(e.message + "\nApp sẽ chỉ luyện từng từ, không có câu ví dụ.");
+    }
+    try { await startSession("words", items, words.join(", ")); } catch (e) { setupError(e); }
+    $("#wdStart").disabled = false; $("#wdWait").innerHTML = "";
+  };
+};
+
+// --- chế độ 5: cặp âm dễ nhầm với người Việt (bộ có sẵn, không cần Claude)
+const PAIRS = [
+  { name: "ship / sheep: /ɪ/ ngắn và /iː/ dài", pairs: ["ship sheep", "sit seat", "live leave", "fill feel"],
+    sents: ["The sheep is on the ship.", "Please sit in your seat.", "I live here, but I leave at six."] },
+  { name: "think / sink: /θ/ và /s/", pairs: ["think sink", "thick sick", "thank sank", "path pass"],
+    sents: ["I think the sink is broken.", "Thank you for the thick book.", "Take the path to pass the test."] },
+  { name: "three / free: /θr/ và /fr/", pairs: ["three free", "thought fought", "thirst first", "thrill frill"],
+    sents: ["Three free tickets for the show.", "I thought they fought about money.", "My first thought was free coffee."] },
+  { name: "bad / bed: /æ/ và /e/", pairs: ["bad bed", "man men", "sad said", "pan pen"],
+    sents: ["The bad bed is in the back room.", "Ten men ran to the van.", "She said she was sad."] },
+  { name: "light / right: /l/ và /r/", pairs: ["light right", "lead read", "long wrong", "glass grass"],
+    sents: ["Turn right at the light.", "The long answer was wrong.", "Put the glass on the grass."] },
+  { name: "Âm cuối /s/ /t/ /d/ /z/", pairs: ["cats dogs", "worked played", "bus buzz", "price prize", "hat had"],
+    sents: ["He likes cats and dogs.", "She worked late and played games.", "What's the price of the prize?"] },
+  { name: "Nguyên âm dài, ngắn: full / fool, cut / cart", pairs: ["full fool", "pull pool", "look Luke", "cut cart"],
+    sents: ["Pull the boat into the pool.", "The cup is full of cool water.", "Look, Luke cut the cart in half."] },
+];
+SETUP.pairs = body => {
+  body.innerHTML = `<p class="mute">Chọn nhóm âm. Mỗi nhóm: đọc từng cặp từ, rồi đọc câu chứa cặp từ.</p>
+    ${PAIRS.map((p, i) => `<div><label style="font-weight:400"><input type="checkbox" value="${i}"> <b>${esc(p.name)}</b> <span class="mute small">${p.pairs.join(" · ")}</span></label></div>`).join("")}
+    <div class="row"><button class="big" id="prStart">Bắt đầu</button></div>`;
+  $("#prStart").onclick = () => {
+    const sel = [...body.querySelectorAll("input:checked")].map(x => PAIRS[+x.value]);
+    if (!sel.length) return setupError("Chọn ít nhất một nhóm.");
+    startSession("pairs", sel.flatMap(p => [...p.pairs, ...p.sents]), sel.map(p => p.name.split(":")[0]).join(", ")).catch(setupError);
   };
 };
 

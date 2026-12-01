@@ -389,6 +389,17 @@ def ok_turns() -> list[dict]:
     return db.q("SELECT t.*, s.started FROM turns t JOIN sessions s ON s.id=t.session_id WHERE t.status='ok' ORDER BY t.id")
 
 
+@handle
+async def word_sentences(request: Request):
+    words = [str(w).strip()[:40] for w in (await body_json(request)).get("words", []) if str(w).strip()][:20]
+    if not words:
+        raise az.FriendlyError("Chưa có từ nào.")
+    try:
+        return JSONResponse({"items": await cc.word_sentences(words)})
+    except cc.ClaudeError as e:
+        raise az.FriendlyError(f"Claude chưa viết được câu: {e}") from None
+
+
 async def weak_words_api(request: Request):
     return JSONResponse(weak_words(ok_turns(), int(request.query_params.get("n") or 10)))
 
@@ -446,6 +457,7 @@ routes = [
     Route("/api/sessions", sessions_list, methods=["GET"]),
     Route("/api/progress", progress),
     Route("/api/weak-words", weak_words_api),
+    Route("/api/word-sentences", word_sentences, methods=["POST"]),
     Route("/api/sessions/{id:int}", session_get),
     Route("/api/sessions/{id:int}/finish", session_finish, methods=["POST"]),
     Route("/api/turns/{id:int}", turn_get),

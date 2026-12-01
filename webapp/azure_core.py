@@ -1,8 +1,10 @@
 """Phần gọi Azure (chấm phát âm + TTS) tách từ server.py cho web app. Không dùng sounddevice/mcp."""
 from __future__ import annotations
 
+import difflib
 import json
 import os
+import re
 import threading
 import wave
 from pathlib import Path
@@ -150,6 +152,10 @@ def _summarize(segments: list[dict], reference_text: str, prosody_on: bool) -> d
         tot = sum(d for _, d in vals) or 1
         return round(sum(v * d for v, d in vals) / tot, 1)
 
+    completeness = wavg("CompletenessScore") if scripted else None
+    if scripted:
+        words, completeness = align_miscue(reference_text, words)
+
     return {
         "mode": "scripted" if scripted else "unscripted",
         "reference_text": reference_text.strip() or None,
@@ -157,12 +163,34 @@ def _summarize(segments: list[dict], reference_text: str, prosody_on: bool) -> d
         "sentence": {
             "accuracy": wavg("AccuracyScore"),
             "fluency": wavg("FluencyScore"),
-            "completeness": wavg("CompletenessScore") if scripted else None,
+            "completeness": completeness,
             "prosody": wavg("ProsodyScore") if prosody_on else None,
             "pron_score": wavg("PronScore"),
         },
         "words": words,
     }
+
+
+def _norm(w: str) -> str:
+    return re.sub(r"[^\w']", "", w.lower())
+
+
+def align_miscue(reference_text: str, words: list[dict]) -> tuple[list[dict], float]:
+    """Nhận dạng liên tục không trả từ bỏ sót, nên tự so câu mẫu với các từ Azure trả về (như mẫu chính thức của Microsoft).
+    shortcut: Azure ép nhận dạng theo câu mẫu nên từ chèn thêm thường không hiện; muốn bắt thì phải chấm thêm một lượt tự do (tốn gấp đôi hạn mức)."""
+    ref = [t for t in map(_norm, reference_text.split()) if t]
+    rec = [_norm(w["word"] or "") for w in words]
+    out = []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, ref, rec, autojunk=False).get_opcodes():
+        if tag == "equal":
+            out += words[j1:j2]
+            continue
+        if tag in ("insert", "replace"):
+            out += [{**w, "error_type": "Insertion"} if w["error_type"] == "None" else w for w in words[j1:j2]]
+        if tag in ("delete", "replace"):
+            out += [{"word": t, "accuracy": 0, "error_type": "Omission", "bad_phonemes": []} for t in ref[i1:i2]]
+    matched = sum(1 for w in out if w["error_type"] not in ("Omission", "Insertion"))
+    return out, round(100 * matched / max(1, len(ref)), 1)
 
 
 def assess(wav_path: Path, reference_text: str = "", on_billed=None) -> dict:
