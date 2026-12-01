@@ -81,7 +81,7 @@ async def usage(_r):
 
 @handle
 async def tts(request: Request):
-    text = (request.query_params.get("text") or "").strip()[:1000]
+    text = (request.query_params.get("text") or "").strip()[:3000]
     voice = request.query_params.get("voice") or "en-US-AndrewNeural"
     rate = SPEEDS.get(request.query_params.get("speed") or "1")
     if not text:
@@ -185,8 +185,8 @@ async def assess(request: Request):
     if len(data) > 25_000_000:
         raise az.FriendlyError("Bản ghi quá dài (tối đa khoảng 10 phút).")
     _check_wav(data)
-    prompt = str(form.get("prompt") or "")[:1000]
-    ref = str(form.get("reference_text") or "")[:1000]
+    prompt = str(form.get("prompt") or "")[:5000]
+    ref = str(form.get("reference_text") or "")[:5000]
     day = REC_ROOT / dt.date.today().isoformat()
     day.mkdir(parents=True, exist_ok=True)
     wav = day / f"web-{dt.datetime.now():%H%M%S}-s{sid}-q{q_idx}.wav"

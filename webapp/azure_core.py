@@ -111,7 +111,7 @@ def _run_assessment(wav_path: Path, reference_text: str, use_prosody: bool):
     rec.canceled.connect(on_canceled)
     rec.session_stopped.connect(lambda _e: done.set())
     rec.start_continuous_recognition()
-    done.wait(timeout=240)
+    done.wait(timeout=600)  # đoạn dài tới 5 phút audio
     rec.stop_continuous_recognition()
     del rec, audio_cfg
     if errors:

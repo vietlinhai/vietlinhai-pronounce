@@ -28,6 +28,7 @@ button.rec{background:#dc2626;border-color:#dc2626}
 label{font-weight:600} select,input,textarea{font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:10px;background:#fff}
 textarea{width:100%;min-height:160px}
 .q{font-size:24px;font-weight:600;margin:6px 0 10px}
+.q.long{font-size:19px;font-weight:500;line-height:1.6;max-height:40vh;overflow:auto}
 .mute{color:var(--mute)} .small{font-size:14px}
 .err{background:var(--badbg);color:var(--bad);border-radius:12px;padding:10px 14px;margin:8px 0}
 .warnbox{background:var(--midbg);color:var(--mid);border-radius:12px;padding:10px 14px;margin:8px 0}
@@ -294,15 +295,22 @@ SETUP.free = body => {
 
 // --- chế độ 3: nhại giọng
 SETUP.shadow = body => {
-  body.innerHTML = `<p class="mute">Dán các câu cần luyện, mỗi dòng một câu. App đọc mẫu, anh đọc theo; Azure chấm theo câu mẫu và báo từ bỏ sót, đọc sai, chèn thêm.</p>
+  body.innerHTML = `<p class="mute">Dán câu hoặc cả đoạn cần luyện. App đọc mẫu, anh đọc theo; Azure chấm theo câu mẫu và báo từ đọc sai, bỏ sót.</p>
     <textarea id="shText" placeholder="I'd love to tell you about my latest project.&#10;Thanks for having me, Renat. I'll keep it short."></textarea>
+    <div class="row"><label>Cách luyện</label><select id="shSplit">
+      <option value="lines">Mỗi dòng là một câu, luyện lần lượt</option>
+      <option value="whole">Đọc cả đoạn một lần (tối đa 3000 ký tự)</option></select></div>
     <div class="row"><button class="big" id="shStart">Bắt đầu</button></div>`;
   $("#shText").value = store.get("shText", "");
+  $("#shSplit").value = store.get("shSplit", "lines");
   $("#shStart").onclick = () => {
     const lines = $("#shText").value.split("\n").map(s => s.trim()).filter(Boolean);
+    const whole = $("#shSplit").value === "whole";
     if (!lines.length) return setupError("Chưa có câu nào.");
-    store.set("shText", $("#shText").value);
-    startSession("shadow", lines, "", {}).catch(setupError);
+    const items = whole ? [lines.join(" ")] : lines;
+    if (items.some(s => s.length > 3000)) return setupError("Đoạn quá dài: tối đa 3000 ký tự mỗi lần đọc. Anh chia thành vài đoạn nhỏ hơn.");
+    store.set("shText", $("#shText").value); store.set("shSplit", $("#shSplit").value);
+    startSession("shadow", items, whole ? "Cả đoạn" : "", { whole }).catch(setupError);
   };
 };
 
@@ -420,6 +428,7 @@ function showItem(i, autoplay = true) {
   S.idx = i;
   $("#progress").textContent = `Câu ${i + 1}/${S.items.length}`;
   $("#prompt").textContent = curText();
+  $("#prompt").classList.toggle("long", curText().length > 200);
   $("#status").innerHTML = "";
   $("#btnNext").disabled = i >= S.items.length - 1;
   if (autoplay) playTTS(curText()).then(() => setTimeout(doRecord, 250));  // đọc xong mới thu, tránh thu tiếng loa
@@ -431,11 +440,14 @@ async function doRecord() {
   if (Player.playing) return;
   const btn = $("#btnRec"), qIdx = S.idx, prompt = curText();
   btn.textContent = "⏹ Dừng"; btn.classList.add("rec");
-  $("#status").innerHTML = `<span class="mute">Đang nghe... (im khoảng 2 giây là tự dừng)</span>`;
+  const whole = !!S.sess.settings.whole;  // đọc cả đoạn: cho ngắt hơi lâu hơn và thu dài hơn
+  $("#status").innerHTML = `<span class="mute">Đang nghe... (im khoảng ${whole ? 4 : 2} giây là tự dừng, hoặc bấm Dừng)</span>`;
   let r;
   try {
     r = await Rec.record({
       noSpeechSec: isQA() ? 20 : 12,
+      silenceStop: whole ? 4 : 2,
+      maxSec: whole ? 300 : 180,
       onLevel: (rms, t) => {
         const db = 20 * Math.log10(Math.max(rms, 1e-3) / 32768);
         $("#meter").style.width = Math.max(0, Math.min(100, (db + 60) / 60 * 100)) + "%";
