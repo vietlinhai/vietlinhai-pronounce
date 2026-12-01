@@ -44,6 +44,7 @@ textarea{width:100%;min-height:160px}
 .w{padding:2px 5px;border-radius:6px;margin:0 1px;cursor:help}
 .w.ok{background:var(--okbg)} .w.mid{background:var(--midbg)} .w.bad{background:var(--badbg)}
 .w.Omission{text-decoration:line-through;background:#eceff4;color:#888} .w.Insertion{outline:2px dashed var(--mid)}
+.w.ub{box-shadow:-3px 0 0 #dc2626}
 .legend{font-size:13px;color:var(--mute)}
 .spin{display:inline-block;width:16px;height:16px;border:3px solid #cbd5e1;border-top-color:var(--pri);border-radius:50%;animation:s 1s linear infinite;vertical-align:-3px}
 @keyframes s{to{transform:rotate(360deg)}}
@@ -551,10 +552,27 @@ function wordsHtml(words, qa) {
   return `<div class="words">${(words || []).map(w => {
     const et = w.error_type && w.error_type !== "None" ? w.error_type : "";
     const ph = (w.bad_phonemes || []).map(p => `/${p.ipa}/ ${Math.round(p.score)}`).join(", ");
-    const tip = `${w.word}: ${fmt(w.accuracy)}${et ? " · " + et : ""}${ph ? " · âm kém: " + ph : ""}`;
-    return `<span class="w ${et === "Omission" || et === "Insertion" ? et : cls(w.accuracy)}" title="${esc(tip)}">${esc(w.word)}</span>`;
+    const ub = (w.prosody || []).includes("UnexpectedBreak");
+    const tip = `${w.word}: ${fmt(w.accuracy)}${et ? " · " + et : ""}${ph ? " · âm kém: " + ph : ""}${ub ? ` · ngắt sai chỗ trước từ này (${w.pause} giây)` : ""}`;
+    return `<span class="w ${et === "Omission" || et === "Insertion" ? et : cls(w.accuracy)}${ub ? " ub" : ""}" title="${esc(tip)}">${esc(w.word)}</span>`;
   }).join(" ")}</div>
-  <div class="legend">Xanh ≥ 80 · Vàng 60–79 · Đỏ &lt; 60${qa ? "" : " · gạch ngang = bỏ sót · viền đứt = chèn thêm"} · Rê chuột vào từ để xem âm sai</div>`;
+  <div class="legend">Xanh ≥ 80 · Vàng 60–79 · Đỏ &lt; 60${qa ? "" : " · gạch ngang = bỏ sót · viền đứt = chèn thêm"}${(words || []).some(w => (w.prosody || []).includes("UnexpectedBreak")) ? " · vạch đỏ bên trái = ngắt sai chỗ" : ""} · Rê chuột vào từ để xem âm sai</div>`;
+}
+function prosodyWhyHtml(a) {
+  const f = a.prosody_feedback, p = (a.sentence || {}).prosody;
+  if (!f || p == null) return "";
+  const list = (ws) => ws.slice(0, 6).map(esc).join(", ") + (ws.length > 6 ? "..." : "");
+  const why = [];
+  if (f.monotone) why.push("<b>Giọng đều đều</b>: cao độ ít lên xuống. Nhấn từ khoá (tên riêng, con số, động từ chính) bằng cách nói cao hơn và dài hơn; hơi lên giọng ở dấu phẩy, xuống giọng ở cuối câu.");
+  if (f.unexpected_break.length) why.push(`<b>Ngắt giữa cụm từ</b> trước: ${list(f.unexpected_break)}. Đọc liền cả cụm, chỉ dừng ở dấu câu.`);
+  if (f.missing_break.length) why.push(`<b>Không dừng ở dấu câu</b> quanh: ${list(f.missing_break)}. Dừng khoảng nửa giây ở dấu phẩy, dấu chấm.`);
+  if (f.long_pauses.length) why.push(`<b>Im lâu</b> (từ 1 giây) trước: ${list(f.long_pauses)}.`);
+  if (f.wpm) why.push(f.wpm < 110 ? `<b>Nói chậm</b>: ${f.wpm} từ/phút (tự nhiên khoảng 130 đến 160).`
+    : f.wpm > 180 ? `<b>Nói nhanh</b>: ${f.wpm} từ/phút (tự nhiên khoảng 130 đến 160).` : `Tốc độ ${f.wpm} từ/phút, vừa phải.`);
+  if (p < 80 && !f.monotone && !f.unexpected_break.length && !f.missing_break.length)
+    why.push("Azure không chỉ ra lỗi ngắt nghỉ hay giọng đều; điểm thấp thường do trọng âm và nhịp đọc đều từng tiếng như tiếng Việt. Nghe mẫu 0.85x rồi nhại đúng chỗ nhấn.");
+  if (!why.length) return "";
+  return `<div class="small" style="margin-top:8px;border-top:1px solid var(--line);padding-top:6px"><b>${p < 80 ? "Vì sao ngữ điệu thấp" : "Ngữ điệu"}</b><ul class="tight">${why.map(x => `<li>${x}</li>`).join("")}</ul></div>`;
 }
 function badWordsHtml(words) {
   const bad = (words || []).filter(w => (w.accuracy ?? 100) < 80 && w.error_type !== "Omission" && w.error_type !== "Insertion")
@@ -569,7 +587,7 @@ function turnCardHtml(t, showActions = true) {
   return `<div class="row"><span class="tag">Câu ${t.q_idx + 1}</span><b>${esc(t.prompt)}</b></div>
     ${t.status === "too_short" ? `<div class="warnbox">Câu trả lời quá ngắn, không gửi Claude chấm.</div>` : ""}
     <div class="scores">
-      <div class="group"><h4>Phát âm (Azure)</h4>${scoreRow("Điểm tổng", s.pron_score)}${scoreRow("Chính xác", s.accuracy)}${scoreRow("Trôi chảy", s.fluency)}${prosody}${complete}</div>
+      <div class="group"><h4>Phát âm (Azure)</h4>${scoreRow("Điểm tổng", s.pron_score)}${scoreRow("Chính xác", s.accuracy)}${scoreRow("Trôi chảy", s.fluency)}${prosody}${complete}${prosodyWhyHtml(a)}</div>
       <div class="group claude">${claudeHtml(t)}</div>
     </div>
     <h4 style="margin:12px 0 4px">${isQAmode(t) ? "Anh đã nói" : "Câu mẫu, tô theo cách anh đọc"}</h4>

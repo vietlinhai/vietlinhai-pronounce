@@ -121,7 +121,7 @@ def _run_assessment(wav_path: Path, reference_text: str, use_prosody: bool):
 
 def _summarize(segments: list[dict], reference_text: str, prosody_on: bool) -> dict:
     scripted = bool(reference_text.strip())
-    texts, words, seg_scores = [], [], []
+    texts, words, seg_scores, spans = [], [], [], []
     for s in segments:
         nb = (s.get("NBest") or [{}])[0]
         texts.append(s.get("DisplayText") or nb.get("Display", ""))
@@ -136,12 +136,19 @@ def _summarize(segments: list[dict], reference_text: str, prosody_on: bool) -> d
                 sc = (p.get("PronunciationAssessment") or {}).get("AccuracyScore")
                 if sc is not None and sc < 60:
                     bad.append({"ipa": p.get("Phoneme"), "score": sc})
+            pros = (wpa.get("Feedback") or {}).get("Prosody") or {}
+            brk, inton = pros.get("Break") or {}, pros.get("Intonation") or {}
+            flags = [e for e in (brk.get("ErrorTypes") or []) + (inton.get("ErrorTypes") or []) if e and e != "None"]
+            if w.get("Offset") is not None:
+                spans.append((w["Offset"], w["Offset"] + w.get("Duration", 0)))
             words.append(
                 {
                     "word": w.get("Word"),
                     "accuracy": wpa.get("AccuracyScore"),
                     "error_type": wpa.get("ErrorType", "None"),
                     "bad_phonemes": bad,
+                    "prosody": flags,  # UnexpectedBreak / MissingBreak / Monotone
+                    "pause": round(brk.get("BreakLength", 0) / 1e7, 2),  # giây im trước từ này
                 }
             )
 
@@ -167,7 +174,22 @@ def _summarize(segments: list[dict], reference_text: str, prosody_on: bool) -> d
             "prosody": wavg("ProsodyScore") if prosody_on else None,
             "pron_score": wavg("PronScore"),
         },
+        "prosody_feedback": prosody_feedback(words, spans) if prosody_on else None,
         "words": words,
+    }
+
+
+def prosody_feedback(words: list[dict], spans: list[tuple[int, int]]) -> dict:
+    """Gom các cờ ngữ điệu Azure trả theo từng từ thành nguyên nhân dễ đọc."""
+    has = lambda flag: [w["word"] for w in words if flag in (w.get("prosody") or [])]
+    minutes = (max(e for _, e in spans) - min(s for s, _ in spans)) / 1e7 / 60 if spans else 0
+    n = sum(1 for w in words if w["error_type"] not in ("Omission", "Insertion"))
+    return {
+        "monotone": bool(has("Monotone")),
+        "unexpected_break": has("UnexpectedBreak"),
+        "missing_break": has("MissingBreak"),
+        "long_pauses": [w["word"] for w in words if (w.get("pause") or 0) >= 1.0],
+        "wpm": round(n / minutes) if minutes > 0.05 else None,
     }
 
 

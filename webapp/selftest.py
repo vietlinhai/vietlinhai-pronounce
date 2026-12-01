@@ -14,6 +14,10 @@ W = lambda w, e="None": {"word": w, "accuracy": 90, "error_type": e, "bad_phonem
 ws, comp = az.align_miscue("Thanks for having me, Renat.", [W("thanks"), W("for"), W("having"), W("me"), W("today")])
 assert [(w["word"], w["error_type"]) for w in ws][-2:] == [("today", "Insertion"), ("renat", "Omission")] and comp == 80.0, ws
 
+pf = az.prosody_feedback([{**W("hi"), "prosody": ["Monotone"]}, {**W("there"), "prosody": ["Monotone", "UnexpectedBreak"], "pause": 1.2}],
+                         [(0, 30_000_000), (30_000_000, 60_000_000)])  # 2 từ trong 6 giây
+assert pf["monotone"] and pf["unexpected_break"] == ["there"] and pf["long_pauses"] == ["there"] and pf["wpm"] == 20, pf
+
 c = TestClient(webapp.app)
 assert c.get("/").status_code == 200
 sid = c.post("/api/sessions", json={"mode": "script", "items": ["Tell me about yourself."]}).json()["id"]
