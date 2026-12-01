@@ -355,6 +355,77 @@ async def session_finish(request: Request):
     return JSONResponse(session_full(sid))
 
 
+# ---------------------------------------------------------------- lịch sử + tiến bộ
+async def sessions_list(request: Request):
+    mode = request.query_params.get("mode") or ""
+    rows = db.q(
+        "SELECT s.id, s.started, s.mode, s.topic, s.items, s.report, COUNT(t.id) AS n_turns, AVG(t.pron) AS pron"
+        " FROM sessions s JOIN turns t ON t.session_id=s.id WHERE (?='' OR s.mode=?)"
+        " GROUP BY s.id ORDER BY s.started DESC LIMIT 300",
+        (mode, mode),
+    )
+    for r in rows:
+        r["n_items"] = len(r.pop("items") or [])
+        rep = r.pop("report") or {}
+        r["score"] = rep.get("score")
+    return JSONResponse(rows)
+
+
+WORD_RE = re.compile(r"[^\w']+")
+
+
+def weak_words(turns: list[dict], n: int) -> list[dict]:
+    cnt, acc = Counter(), defaultdict(list)
+    for t in turns:
+        for w in bad_words((t.get("azure") or {}).get("words", []), 99):
+            k = WORD_RE.sub("", (w["word"] or "").lower())
+            if k:
+                cnt[k] += 1
+                acc[k].append(w["accuracy"])
+    return [{"word": k, "count": c, "avg_accuracy": avg(acc[k])} for k, c in cnt.most_common(n)]
+
+
+def ok_turns() -> list[dict]:
+    return db.q("SELECT t.*, s.started FROM turns t JOIN sessions s ON s.id=t.session_id WHERE t.status='ok' ORDER BY t.id")
+
+
+async def weak_words_api(request: Request):
+    return JSONResponse(weak_words(ok_turns(), int(request.query_params.get("n") or 10)))
+
+
+async def progress(_r):
+    turns = ok_turns()
+    by_sess = defaultdict(list)
+    for t in turns:
+        by_sess[t["session_id"]].append(t)
+    series = [{"date": ts[0]["started"], "pron": avg(t["pron"] for t in ts), "fluency": avg(t["fluency"] for t in ts),
+               "accuracy": avg(t["accuracy"] for t in ts)} for ts in by_sess.values()]
+    series.sort(key=lambda x: x["date"])
+
+    # Âm sai: so tỉ lệ (lần sai / 100 từ) nửa cũ với nửa mới của lịch sử để biết đang giảm hay tăng.
+    half = len(turns) // 2
+    parts = (turns[:half], turns[half:]) if half else ([], turns)
+    rates = []
+    for part in parts:
+        n_words = sum(len((t["azure"] or {}).get("words", [])) for t in part) or 1
+        rates.append({p["ipa"]: p["count"] * 100 / n_words for p in phoneme_errors(part, 999)})
+    phonemes = [{**p, "old_rate": round(rates[0].get(p["ipa"], 0), 2) if half else None, "new_rate": round(rates[1].get(p["ipa"], 0), 2)}
+                for p in phoneme_errors(turns, 15)]
+
+    days = sorted({dt.date.fromisoformat(t["started"][:10]) for t in turns})
+    today, streak = dt.date.today(), 0
+    day = today if today in days else today - dt.timedelta(days=1)
+    while day in days:
+        streak, day = streak + 1, day - dt.timedelta(days=1)
+    weeks = []
+    for i in range(7, -1, -1):
+        start = today - dt.timedelta(days=today.weekday() + 7 * i)
+        n = sum(1 for ts in by_sess.values() if start <= dt.date.fromisoformat(ts[0]["started"][:10]) < start + dt.timedelta(days=7))
+        weeks.append({"week": start.isoformat(), "sessions": n})
+    return JSONResponse({"series": series, "phonemes": phonemes, "words": weak_words(turns, 15), "weeks": weeks,
+                         "streak": streak, "days": len(days), "sessions": len(by_sess)})
+
+
 async def recording(request: Request):
     t = db.one("SELECT wav FROM turns WHERE id=?", (int(request.path_params["id"]),))
     path = (ROOT / t["wav"]).resolve() if t and t["wav"] else None
@@ -372,6 +443,9 @@ routes = [
     Route("/api/sets", sets_create, methods=["POST"]),
     Route("/api/sets/{id:int}", sets_item, methods=["PUT", "DELETE"]),
     Route("/api/sessions", session_create, methods=["POST"]),
+    Route("/api/sessions", sessions_list, methods=["GET"]),
+    Route("/api/progress", progress),
+    Route("/api/weak-words", weak_words_api),
     Route("/api/sessions/{id:int}", session_get),
     Route("/api/sessions/{id:int}/finish", session_finish, methods=["POST"]),
     Route("/api/turns/{id:int}", turn_get),

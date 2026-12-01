@@ -522,10 +522,10 @@ function claudeDetailHtml(t) {
     ${c.comment ? `<b>Nội dung</b><div>${esc(c.comment)}</div>` : ""}</div>`;
 }
 function renderTurn(t, box = $("#turns"), showActions = true) {
-  let el = document.getElementById("turn-" + t.id);
+  let el = [...box.children].find(x => x.dataset.tid == t.id);
   if (!el) {
     el = document.createElement("div");
-    el.className = "card"; el.id = "turn-" + t.id;
+    el.className = "card"; el.dataset.tid = t.id;
     box.prepend(el);
   }
   el.innerHTML = turnCardHtml(t, showActions);
@@ -557,7 +557,92 @@ $("#btnFinish").onclick = finishSession;
 document.querySelectorAll("nav button").forEach(b => b.onclick = () => {
   document.querySelectorAll("nav button").forEach(x => x.classList.toggle("on", x === b));
   for (const t of ["practice", "history", "progress"]) $("#tab-" + t).classList.toggle("hidden", t !== b.dataset.tab);
+  if (b.dataset.tab === "history") renderHistory();
+  if (b.dataset.tab === "progress") renderProgress();
 });
+
+// ------------------------------------------------------------ lịch sử
+const dtFmt = s => new Date(s).toLocaleString("vi-VN", { dateStyle: "short", timeStyle: "short" });
+async function renderHistory() {
+  const box = $("#tab-history");
+  const mode = store.get("histMode", "");
+  box.innerHTML = `<div class="card"><div class="row"><h2 style="margin:0">Lịch sử luyện</h2><span style="margin-left:auto"></span>
+    <label>Chế độ</label><select id="histMode"><option value="">Tất cả</option>${Object.entries(MODES).map(([k, m]) => `<option value="${k}">${m.name}</option>`).join("")}</select></div>
+    <div id="histList"><span class="spin"></span></div></div><div id="histDetail"></div>`;
+  $("#histMode").value = mode;
+  $("#histMode").onchange = () => { store.set("histMode", $("#histMode").value); renderHistory(); };
+  try {
+    const rows = await api("/api/sessions?mode=" + mode);
+    $("#histList").innerHTML = rows.length ? `<table><tr><th>Thời gian</th><th>Chế độ</th><th>Chủ đề</th><th>Số câu</th><th>Phát âm TB</th><th>Điểm buổi</th></tr>
+      ${rows.map(r => `<tr data-id="${r.id}" style="cursor:pointer"><td>${dtFmt(r.started)}</td><td>${MODES[r.mode].name.slice(3)}</td><td>${esc(r.topic)}</td>
+        <td>${r.n_turns} lượt / ${r.n_items} câu</td><td class="c-${cls(r.pron)}">${fmt(r.pron)}</td><td>${r.score == null ? "–" : `<b class="c-${cls(r.score)}">${fmt(r.score)}</b>`}</td></tr>`).join("")}</table>`
+      : `<p class="mute">Chưa có buổi luyện nào.</p>`;
+    $("#histList").querySelectorAll("tr[data-id]").forEach(tr => tr.onclick = () => showHistory(+tr.dataset.id));
+  } catch (e) { $("#histList").innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+}
+async function showHistory(id) {
+  const box = $("#histDetail");
+  box.innerHTML = `<div class="card"><span class="spin"></span></div>`;
+  try {
+    const s = await api("/api/sessions/" + id);
+    box.innerHTML = `<div class="card"><div class="row"><h3 style="margin:0">${MODES[s.mode].name} · ${dtFmt(s.started)}</h3>
+      ${s.report ? "" : `<button class="btn" id="histFinish">Tổng kết buổi này</button>`}</div><div class="mute">${esc(s.topic)}</div></div>
+      <div id="histReport"></div><div id="histTurns"></div>`;
+    if (s.report) renderReport(s, $("#histReport"));
+    else $("#histFinish").onclick = async () => renderReport(await api(`/api/sessions/${id}/finish`, { method: "POST" }), $("#histReport"));
+    [...s.turns].reverse().forEach(t => renderTurn(t, $("#histTurns"), false));
+    box.scrollIntoView({ behavior: "smooth" });
+  } catch (e) { box.innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+}
+
+// ------------------------------------------------------------ tiến bộ (biểu đồ SVG tự vẽ)
+function lineChart(series, keys) {
+  const W = 900, H = 260, L = 36, R = 12, T = 12, B = 28, n = series.length;
+  const x = i => L + (n < 2 ? (W - L - R) / 2 : i * (W - L - R) / (n - 1)), y = v => T + (100 - v) * (H - T - B) / 100;
+  let g = "";
+  for (let v = 0; v <= 100; v += 20) g += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="#e5e7eb"/><text x="${L - 6}" y="${y(v) + 4}" font-size="11" text-anchor="end" fill="#667085">${v}</text>`;
+  const step = Math.max(1, Math.ceil(n / 8));
+  series.forEach((p, i) => { if (i % step === 0) g += `<text x="${x(i)}" y="${H - 8}" font-size="11" text-anchor="middle" fill="#667085">${new Date(p.date).toLocaleDateString("vi-VN", { day: "2-digit", month: "2-digit" })}</text>`; });
+  for (const [k, label, color] of keys) {
+    const pts = series.map((p, i) => p[k] == null ? null : [x(i), y(p[k]), p]).filter(Boolean);
+    g += `<polyline fill="none" stroke="${color}" stroke-width="2.5" points="${pts.map(p => p[0] + "," + p[1]).join(" ")}"/>`;
+    g += pts.map(([px, py, p]) => `<circle cx="${px}" cy="${py}" r="4" fill="${color}"><title>${label} ${fmt(p[k])} · ${dtFmt(p.date)}</title></circle>`).join("");
+  }
+  const legend = keys.map(([, label, c]) => `<span style="color:${c};font-weight:600">● ${label}</span>`).join(" &nbsp; ");
+  return `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Biểu đồ điểm theo thời gian">${g}</svg><div class="small">${legend}</div>`;
+}
+function barChart(rows) {
+  const W = 900, H = 160, B = 26, max = Math.max(1, ...rows.map(r => r.sessions)), bw = (W - 20) / rows.length;
+  return `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Số buổi luyện theo tuần">${rows.map((r, i) => {
+    const h = (H - B - 18) * r.sessions / max, x = 10 + i * bw;
+    return `<rect x="${x + 8}" y="${H - B - h}" width="${bw - 16}" height="${h}" rx="6" fill="#2563eb"><title>${r.sessions} buổi</title></rect>
+      <text x="${x + bw / 2}" y="${H - B - h - 4}" font-size="12" text-anchor="middle">${r.sessions}</text>
+      <text x="${x + bw / 2}" y="${H - 8}" font-size="11" text-anchor="middle" fill="#667085">${new Date(r.week).toLocaleDateString("vi-VN", { day: "2-digit", month: "2-digit" })}</text>`;
+  }).join("")}</svg>`;
+}
+async function renderProgress() {
+  const box = $("#tab-progress");
+  box.innerHTML = `<div class="card"><span class="spin"></span></div>`;
+  try {
+    const p = await api("/api/progress");
+    if (!p.series.length) { box.innerHTML = `<div class="card mute">Chưa có dữ liệu. Luyện vài buổi rồi quay lại đây.</div>`; return; }
+    const trend = x => x.old_rate == null ? "–" : x.new_rate < x.old_rate ? `<span class="c-ok">↓ giảm (${x.old_rate} → ${x.new_rate})</span>`
+      : x.new_rate > x.old_rate ? `<span class="c-bad">↑ tăng (${x.old_rate} → ${x.new_rate})</span>` : `= giữ nguyên (${x.new_rate})`;
+    box.innerHTML = `
+      <div class="card"><h2 style="margin:0 0 6px">Tiến bộ</h2>
+        <div class="row"><span class="tag">🔥 Chuỗi ${p.streak} ngày liên tiếp</span><span class="tag">${p.sessions} buổi</span><span class="tag">${p.days} ngày có luyện</span></div></div>
+      <div class="card"><h3 style="margin-top:0">Điểm trung bình mỗi buổi</h3>
+        ${lineChart(p.series, [["pron", "Điểm tổng", "#2563eb"], ["fluency", "Trôi chảy", "#16a34a"], ["accuracy", "Chính xác", "#d97706"]])}</div>
+      <div class="card"><h3 style="margin-top:0">Số buổi luyện theo tuần (8 tuần gần nhất)</h3>${barChart(p.weeks)}</div>
+      <div class="card"><h3 style="margin-top:0">Âm (phoneme) sai nhiều nhất</h3>
+        <div class="mute small">Xu hướng: số lần sai trên 100 từ, nửa lịch sử cũ so với nửa mới.</div>
+        <table><tr><th>Âm</th><th>Số lần sai</th><th>Ví dụ</th><th>Xu hướng</th></tr>
+        ${p.phonemes.map(x => `<tr><td><b>/${esc(x.ipa)}/</b></td><td>${x.count}</td><td>${x.words.map(esc).join(", ")}</td><td>${trend(x)}</td></tr>`).join("") || `<tr><td colspan="4" class="mute">Chưa có âm sai.</td></tr>`}</table></div>
+      <div class="card"><h3 style="margin-top:0">Từ hay sai nhất</h3>
+        <table><tr><th>Từ</th><th>Số lần sai</th><th>Độ chính xác TB</th></tr>
+        ${p.words.map(w => `<tr><td><b>${esc(w.word)}</b></td><td>${w.count}</td><td class="c-${cls(w.avg_accuracy)}">${fmt(w.avg_accuracy)}</td></tr>`).join("") || `<tr><td colspan="3" class="mute">Chưa có.</td></tr>`}</table></div>`;
+  } catch (e) { box.innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+}
 
 renderHome();
 loadVoices().catch(e => alert(e.message));
