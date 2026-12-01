@@ -1,0 +1,445 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Luyện nói tiếng Anh</title>
+<style>
+:root{--bg:#f6f7fb;--card:#fff;--ink:#1d2433;--mute:#667085;--line:#e3e6ee;--pri:#2563eb;--pri2:#1d4ed8;
+  --ok:#15803d;--okbg:#dcfce7;--mid:#a16207;--midbg:#fef3c7;--bad:#b91c1c;--badbg:#fee2e2}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.5 system-ui,"Segoe UI",Roboto,sans-serif}
+header{position:sticky;top:0;z-index:5;background:#fff;border-bottom:1px solid var(--line);display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:10px 20px}
+header h1{font-size:20px;margin:0 12px 0 0}
+nav button{background:none;border:0;font:inherit;padding:8px 14px;border-radius:10px;cursor:pointer;color:var(--mute)}
+nav button.on{background:#e8efff;color:var(--pri2);font-weight:600}
+#usage{margin-left:auto;font-size:13px;color:var(--mute);text-align:right;line-height:1.3}
+#usage b.warn{color:var(--bad)}
+main{max-width:980px;margin:0 auto;padding:20px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px 20px;margin-bottom:16px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:14px}
+.mode{cursor:pointer;border:2px solid var(--line);border-radius:16px;background:#fff;padding:16px;text-align:left;font:inherit}
+.mode:hover{border-color:var(--pri)} .mode h3{margin:0 0 4px;font-size:18px} .mode p{margin:0;color:var(--mute);font-size:15px}
+button.big,button.btn{font:inherit;border-radius:12px;border:1px solid var(--line);background:#fff;padding:10px 16px;cursor:pointer;min-height:46px}
+button.big{background:var(--pri);border-color:var(--pri);color:#fff;font-weight:600;font-size:18px;padding:12px 22px}
+button.big:hover{background:var(--pri2)} button:disabled{opacity:.45;cursor:not-allowed}
+button.rec{background:#dc2626;border-color:#dc2626}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:8px 0}
+label{font-weight:600} select,input,textarea{font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:10px;background:#fff}
+textarea{width:100%;min-height:160px}
+.q{font-size:24px;font-weight:600;margin:6px 0 10px}
+.mute{color:var(--mute)} .small{font-size:14px}
+.err{background:var(--badbg);color:var(--bad);border-radius:12px;padding:10px 14px;margin:8px 0}
+.warnbox{background:var(--midbg);color:var(--mid);border-radius:12px;padding:10px 14px;margin:8px 0}
+.meter{height:14px;background:#eef0f5;border-radius:8px;overflow:hidden;flex:1;min-width:160px}
+.meter>i{display:block;height:100%;width:0;background:linear-gradient(90deg,#22c55e,#eab308 75%,#ef4444)}
+.scores{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+@media(max-width:700px){.scores{grid-template-columns:1fr}}
+.group{border:1px solid var(--line);border-radius:12px;padding:10px 14px}
+.group h4{margin:0 0 6px;font-size:15px;color:var(--mute)}
+.sc{display:flex;justify-content:space-between;padding:2px 0} .sc b{font-variant-numeric:tabular-nums}
+.c-ok{color:var(--ok)} .c-mid{color:var(--mid)} .c-bad{color:var(--bad)}
+.words{line-height:2.1;font-size:19px}
+.w{padding:2px 5px;border-radius:6px;margin:0 1px;cursor:help}
+.w.ok{background:var(--okbg)} .w.mid{background:var(--midbg)} .w.bad{background:var(--badbg)}
+.w.Omission{text-decoration:line-through;background:#eceff4;color:#888} .w.Insertion{outline:2px dashed var(--mid)}
+.legend{font-size:13px;color:var(--mute)}
+.spin{display:inline-block;width:16px;height:16px;border:3px solid #cbd5e1;border-top-color:var(--pri);border-radius:50%;animation:s 1s linear infinite;vertical-align:-3px}
+@keyframes s{to{transform:rotate(360deg)}}
+table{border-collapse:collapse;width:100%} td,th{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;font-size:15px}
+.hidden{display:none!important}
+.tag{display:inline-block;background:#eef2ff;color:#3730a3;border-radius:8px;padding:0 8px;font-size:13px}
+ul.tight{margin:4px 0;padding-left:20px}
+</style>
+</head>
+<body>
+<header>
+  <h1>🎙️ Luyện nói tiếng Anh</h1>
+  <nav>
+    <button data-tab="practice" class="on">Luyện</button>
+    <button data-tab="history">Lịch sử</button>
+    <button data-tab="progress">Tiến bộ</button>
+  </nav>
+  <label class="small">Giọng <select id="voice"></select></label>
+  <div id="usage"></div>
+</header>
+<main>
+  <section id="tab-practice">
+    <div id="home">
+      <div class="grid" id="modes"></div>
+    </div>
+    <div id="setup" class="hidden"></div>
+    <div id="run" class="hidden">
+      <div class="card">
+        <div class="row"><span id="progress" class="tag"></span><span id="runTitle" class="mute small"></span>
+          <span style="margin-left:auto"></span><button class="btn" id="btnQuit">Thoát</button></div>
+        <div class="q" id="prompt"></div>
+        <div class="row">
+          <button class="btn" id="btnListen">🔊 Nghe</button>
+          <button class="btn" id="btnSlow85">🐢 0.85x</button>
+          <button class="btn" id="btnSlow70">🐌 0.7x</button>
+        </div>
+        <div class="row">
+          <button class="big" id="btnRec">🎤 Bắt đầu nói</button>
+          <div class="meter"><i id="meter"></i></div>
+          <span id="recTime" class="mute small"></span>
+        </div>
+        <div id="status" class="mute"></div>
+        <div class="row">
+          <button class="btn" id="btnNext">Câu tiếp →</button>
+          <button class="btn" id="btnFinish">Kết thúc và tổng kết</button>
+        </div>
+      </div>
+      <div id="report"></div>
+      <div id="turns"></div>
+    </div>
+  </section>
+  <section id="tab-history" class="hidden"></section>
+  <section id="tab-progress" class="hidden"></section>
+</main>
+
+<script>
+"use strict";
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmt = v => v == null ? "–" : Math.round(v);
+const cls = v => v == null ? "" : v >= 80 ? "ok" : v >= 60 ? "mid" : "bad";
+const store = { get(k, d) { try { return localStorage.getItem(k) ?? d } catch { return d } },
+                set(k, v) { try { localStorage.setItem(k, v) } catch {} } };
+
+async function api(path, opts = {}) {
+  if (opts.json !== undefined) {
+    opts = { ...opts, body: JSON.stringify(opts.json), headers: { "Content-Type": "application/json" } };
+    delete opts.json;
+  }
+  let r;
+  try { r = await fetch(path, opts); } catch { throw new Error("Không kết nối được máy chủ app (cửa sổ chay-app.bat đã tắt?)."); }
+  const d = await r.json().catch(() => ({ error: "Máy chủ trả lỗi " + r.status }));
+  if (!r.ok || (d && d.error)) throw new Error(d.error || "Lỗi " + r.status);
+  return d;
+}
+
+// ------------------------------------------------------------ hạn mức
+async function refreshUsage() {
+  try {
+    const u = await api("/api/usage");
+    const m = u.stt_seconds / 60, ml = u.stt_limit / 60, p1 = u.stt_seconds / u.stt_limit, p2 = u.tts_chars / u.tts_limit;
+    $("#usage").innerHTML = `Tháng ${esc(u.month)} (gói F0)<br>Chấm: <b class="${p1 > .8 ? "warn" : ""}">${m.toFixed(1)}/${ml} phút</b>
+      · Đọc: <b class="${p2 > .8 ? "warn" : ""}">${(u.tts_chars / 1000).toFixed(1)}k/${u.tts_limit / 1000}k ký tự</b>`;
+  } catch {}
+}
+
+// ------------------------------------------------------------ giọng + phát TTS
+const Player = { audio: new Audio(), playing: false };
+async function loadVoices() {
+  const vs = await api("/api/voices");
+  $("#voice").innerHTML = vs.map(v => `<option value="${v.voice}">${v.voice.replace("en-US-", "").replace("Neural", "")} (${v.gender}, ${esc(v.note)})</option>`).join("");
+  $("#voice").value = store.get("voice", "en-US-AndrewNeural");
+  $("#voice").onchange = () => store.set("voice", $("#voice").value);
+}
+function playTTS(text, speed = "1") {
+  if (Rec.active || !text) return Promise.resolve();
+  const url = `/api/tts?speed=${speed}&voice=${encodeURIComponent($("#voice").value)}&text=${encodeURIComponent(text)}`;
+  return playUrl(url).finally(refreshUsage);
+}
+function playUrl(url) {
+  return new Promise(resolve => {
+    const a = Player.audio;
+    a.pause();
+    a.src = url;
+    Player.playing = true;
+    setRecEnabled();
+    const done = () => { Player.playing = false; setRecEnabled(); resolve(); };
+    a.onended = done;
+    a.onerror = async () => {  // lấy thông điệp lỗi tiếng Việt từ server
+      try { const r = await fetch(url); const d = await r.json(); showError(d.error); } catch { showError("Không phát được âm thanh."); }
+      done();
+    };
+    a.play().catch(done);
+  });
+}
+function setRecEnabled() { $("#btnRec").disabled = Player.playing && !Rec.active; }
+
+// ------------------------------------------------------------ thu âm: getUserMedia -> WAV 16 kHz mono
+const Rec = {
+  active: false, stopNow: false,
+  async record({ noSpeechSec = 20, maxSec = 180, silenceStop = 2.0, onLevel = () => {} }) {
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } });
+    } catch (e) {
+      if (e.name === "NotAllowedError") throw new Error("Trình duyệt đang chặn mic. Bấm biểu tượng ổ khoá/cài đặt cạnh thanh địa chỉ, cho phép Micro, rồi tải lại trang.");
+      if (e.name === "NotFoundError") throw new Error("Không thấy mic nào. Cắm mic rồi thử lại.");
+      if (e.name === "NotReadableError") throw new Error("Mic đang bị app khác chiếm (Zoom, Meet...). Tắt app đó rồi thử lại.");
+      throw new Error("Không mở được mic: " + e.message);
+    }
+    Player.audio.pause();
+    this.active = true; this.stopNow = false;
+    const ctx = new AudioContext();
+    const src = ctx.createMediaStreamSource(stream);
+    const proc = ctx.createScriptProcessor(4096, 1, 1);
+    const chunks = [];
+    let t = 0, started = false, silent = 0, thr = 20, recent = [];
+    const calib = [];
+    return await new Promise(resolve => {
+      const finish = () => {
+        proc.onaudioprocess = null;
+        proc.disconnect(); src.disconnect();
+        stream.getTracks().forEach(k => k.stop());
+        ctx.close();
+        this.active = false;
+        onLevel(0);
+        resolve({ ...toWav16k(chunks, ctx.sampleRate), started, secs: t });
+      };
+      proc.onaudioprocess = e => {
+        const x = new Float32Array(e.inputBuffer.getChannelData(0));
+        chunks.push(x);
+        const dur = x.length / ctx.sampleRate;
+        t += dur;
+        let s = 0; for (let i = 0; i < x.length; i++) s += x[i] * x[i];
+        const rms = Math.sqrt(s / x.length) * 32768;  // cùng thang int16 như server.py
+        onLevel(rms, t);
+        if (t <= 0.5) {  // đo nền ồn bằng trung vị
+          calib.push(rms);
+          const sorted = [...calib].sort((a, b) => a - b);
+          thr = Math.max(20, sorted[sorted.length >> 1] * 2.5);
+        } else {
+          const loud = rms > thr;
+          recent = [...recent, loud].slice(-4);
+          if (loud) { silent = 0; if (recent.filter(Boolean).length >= 2) started = true; }
+          else if (started) silent += dur;
+        }
+        if (this.stopNow || (started && silent >= silenceStop) || (!started && t >= noSpeechSec) || t >= maxSec) finish();
+      };
+      src.connect(proc); proc.connect(ctx.destination);
+    });
+  },
+};
+function toWav16k(chunks, rate) {
+  let n = 0; for (const c of chunks) n += c.length;
+  const all = new Float32Array(n); let o = 0; for (const c of chunks) { all.set(c, o); o += c.length; }
+  const ratio = rate / 16000, m = Math.floor(n / ratio), pcm = new Float32Array(m);
+  let peak = 0;
+  for (let i = 0; i < m; i++) {  // hạ mẫu bằng trung bình khối (lọc thấp đơn giản)
+    const a = Math.floor(i * ratio), b = Math.max(a + 1, Math.floor((i + 1) * ratio));
+    let s = 0; for (let j = a; j < b; j++) s += all[j];
+    pcm[i] = s / (b - a);
+    peak = Math.max(peak, Math.abs(pcm[i]));
+  }
+  const peak16 = peak * 32768;
+  const rawPeakDb = 20 * Math.log10(Math.max(peak16, 1e-3) / 32768);
+  let gain = 1;
+  if (peak16 > 0 && peak16 < 8000) gain = Math.min(40, 0.7 * 32767 / peak16);  // mic nhỏ -> khuếch đại như server.py
+  const buf = new ArrayBuffer(44 + m * 2), v = new DataView(buf);
+  const str = (p, s) => { for (let i = 0; i < s.length; i++) v.setUint8(p + i, s.charCodeAt(i)); };
+  str(0, "RIFF"); v.setUint32(4, 36 + m * 2, true); str(8, "WAVE"); str(12, "fmt ");
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 16000, true);
+  v.setUint32(28, 32000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, "data"); v.setUint32(40, m * 2, true);
+  for (let i = 0; i < m; i++) v.setInt16(44 + i * 2, Math.max(-32768, Math.min(32767, Math.round(pcm[i] * gain * 32768))), true);
+  return { blob: new Blob([buf], { type: "audio/wav" }), rawPeakDb, gain };
+}
+
+// ------------------------------------------------------------ các chế độ
+const MODES = {
+  script: { name: "1. Hỏi đáp theo kịch bản", desc: "Dán danh sách câu hỏi hoặc chọn bộ có sẵn, trả lời tự do, Claude nhận xét.", engine: "qa" },
+  free: { name: "2. Hỏi đáp tự do theo chủ đề", desc: "Claude sinh câu hỏi theo chủ đề, mức độ, có thể hỏi nối tiếp.", engine: "qa" },
+  shadow: { name: "3. Nhại giọng (shadowing)", desc: "App đọc mẫu, anh đọc theo, chấm có câu mẫu.", engine: "list" },
+  words: { name: "4. Luyện từ hay sai", desc: "Lấy từ lịch sử các từ anh hay đọc sai.", engine: "list" },
+  pairs: { name: "5. Cặp âm dễ nhầm", desc: "ship/sheep, think/sink, light/right, âm cuối...", engine: "list" },
+};
+const SETUP = {};  // mode -> hàm dựng màn hình thiết lập
+function renderHome() {
+  $("#modes").innerHTML = Object.entries(MODES).map(([k, m]) =>
+    `<button class="mode" data-mode="${k}"><h3>${m.name}</h3><p>${m.desc}</p></button>`).join("");
+  $("#modes").querySelectorAll(".mode").forEach(b => b.onclick = () => openSetup(b.dataset.mode));
+}
+function show(id) { for (const x of ["home", "setup", "run"]) $("#" + x).classList.toggle("hidden", x !== id); }
+function openSetup(mode) {
+  show("setup");
+  const box = $("#setup");
+  box.innerHTML = `<div class="card"><div class="row"><h2 style="margin:0">${MODES[mode].name}</h2><span style="margin-left:auto"></span>
+    <button class="btn" id="setupBack">← Chọn chế độ khác</button></div><div id="setupBody"></div><div id="setupErr"></div></div>`;
+  $("#setupBack").onclick = () => show("home");
+  (SETUP[mode] || (b => b.innerHTML = `<p class="mute">Chế độ này đang được làm.</p>`))($("#setupBody"));
+}
+function setupError(e) { $("#setupErr").innerHTML = e ? `<div class="err">${esc(e.message || e)}</div>` : ""; }
+
+// --- chế độ 1: bộ câu hỏi
+SETUP.script = async body => {
+  const sets = await api("/api/sets");
+  body.innerHTML = `
+    <div class="row"><label>Bộ câu hỏi</label><select id="setSel">${sets.map(s => `<option value="${s.id}">${esc(s.name)} (${s.questions.length} câu)</option>`).join("")}</select>
+      <button class="btn" id="setEdit">Sửa</button><button class="btn" id="setDel">Xoá</button><button class="btn" id="setNew">+ Bộ mới</button></div>
+    <div id="setEditor" class="hidden">
+      <div class="row"><label>Tên bộ</label><input id="setName" style="flex:1"></div>
+      <textarea id="setText" placeholder="Mỗi dòng một câu hỏi"></textarea>
+      <div class="row"><button class="btn" id="setSave">Lưu bộ</button><button class="btn" id="setCancel">Huỷ</button></div>
+    </div>
+    <div class="row"><label>Thứ tự</label><select id="setOrder"><option value="seq">Theo thứ tự</option><option value="shuffle">Xáo trộn</option></select>
+      <label>Số câu</label><input id="setCount" type="number" min="1" style="width:90px"></div>
+    <div class="row"><button class="big" id="setStart">Bắt đầu</button></div>`;
+  let editing = null;
+  const cur = () => sets.find(s => s.id == $("#setSel").value);
+  const syncCount = () => { const s = cur(); $("#setCount").value = s ? s.questions.length : ""; $("#setCount").max = s ? s.questions.length : 1; };
+  syncCount();
+  $("#setSel").onchange = syncCount;
+  const openEditor = s => { editing = s; $("#setEditor").classList.remove("hidden"); $("#setName").value = s ? s.name : ""; $("#setText").value = s ? s.questions.join("\n") : ""; };
+  $("#setNew").onclick = () => openEditor(null);
+  $("#setEdit").onclick = () => cur() && openEditor(cur());
+  $("#setCancel").onclick = () => $("#setEditor").classList.add("hidden");
+  $("#setDel").onclick = async () => {
+    const s = cur(); if (!s || !confirm(`Xoá bộ "${s.name}"?`)) return;
+    try { await api(`/api/sets/${s.id}`, { method: "DELETE" }); openSetup("script"); } catch (e) { setupError(e); }
+  };
+  $("#setSave").onclick = async () => {
+    const json = { name: $("#setName").value, questions: $("#setText").value.split("\n") };
+    try {
+      if (editing) await api(`/api/sets/${editing.id}`, { method: "PUT", json });
+      else await api("/api/sets", { method: "POST", json });
+      openSetup("script");
+    } catch (e) { setupError(e); }
+  };
+  $("#setStart").onclick = () => {
+    const s = cur(); if (!s) return setupError("Chưa có bộ câu hỏi nào. Bấm + Bộ mới.");
+    let qs = [...s.questions];
+    if ($("#setOrder").value === "shuffle") qs.sort(() => Math.random() - .5);
+    qs = qs.slice(0, Math.max(1, +$("#setCount").value || qs.length));
+    startSession("script", qs, s.name, { order: $("#setOrder").value }).catch(setupError);
+  };
+};
+
+// ------------------------------------------------------------ chạy buổi luyện
+const S = { sess: null, items: [], idx: 0 };
+async function startSession(mode, items, topic, settings = {}) {
+  const { id } = await api("/api/sessions", { method: "POST", json: { mode, items, topic, settings } });
+  Object.assign(S, { sess: { id, mode, topic, settings }, items, idx: 0 });
+  $("#turns").innerHTML = ""; $("#report").innerHTML = "";
+  $("#runTitle").textContent = MODES[mode].name + (topic ? " · " + topic : "");
+  show("run");
+  showItem(0);
+}
+const isQA = () => MODES[S.sess.mode].engine === "qa";
+function curText() { return S.items[S.idx]; }
+function showItem(i, autoplay = true) {
+  S.idx = i;
+  $("#progress").textContent = `Câu ${i + 1}/${S.items.length}`;
+  $("#prompt").textContent = curText();
+  $("#status").innerHTML = "";
+  $("#btnNext").disabled = i >= S.items.length - 1;
+  if (autoplay) playTTS(curText()).then(() => setTimeout(doRecord, 250));  // đọc xong mới thu, tránh thu tiếng loa
+}
+function showError(msg) { if (msg) $("#status").innerHTML = `<div class="err">${esc(msg)}</div>`; }
+
+async function doRecord() {
+  if (Rec.active) { Rec.stopNow = true; return; }
+  if (Player.playing) return;
+  const btn = $("#btnRec"), qIdx = S.idx, prompt = curText();
+  btn.textContent = "⏹ Dừng"; btn.classList.add("rec");
+  $("#status").innerHTML = `<span class="mute">Đang nghe... (im khoảng 2 giây là tự dừng)</span>`;
+  let r;
+  try {
+    r = await Rec.record({
+      noSpeechSec: isQA() ? 20 : 12,
+      onLevel: (rms, t) => {
+        const db = 20 * Math.log10(Math.max(rms, 1e-3) / 32768);
+        $("#meter").style.width = Math.max(0, Math.min(100, (db + 60) / 60 * 100)) + "%";
+        $("#recTime").textContent = t ? t.toFixed(1) + " giây" : "";
+      },
+    });
+  } catch (e) { showError(e.message); return; }
+  finally { btn.textContent = "🎤 Bắt đầu nói"; btn.classList.remove("rec"); }
+  const warn = r.rawPeakDb < -35 ? `<div class="warnbox">Mic thu rất nhỏ (${r.rawPeakDb.toFixed(0)} dBFS, đã tự khuếch đại x${r.gain.toFixed(0)}). Nên tăng Input volume: Settings › System › Sound › Input, kéo lên 80 đến 100%.</div>` : "";
+  if (!r.started) {
+    $("#status").innerHTML = `<div class="err">Không nghe thấy tiếng nói trong ${r.secs.toFixed(0)} giây (chưa gửi Azure, không tốn hạn mức). Bấm "Bắt đầu nói" để thử lại.</div>${warn}`;
+    return;
+  }
+  $("#status").innerHTML = `<span class="spin"></span> Đang chấm phát âm...${warn}`;
+  const fd = new FormData();
+  fd.append("session_id", S.sess.id); fd.append("q_idx", qIdx); fd.append("prompt", prompt);
+  fd.append("reference_text", isQA() ? "" : prompt);
+  fd.append("audio", r.blob, "rec.wav");
+  try {
+    const turn = await api("/api/assess", { method: "POST", body: fd });
+    $("#status").innerHTML = warn;
+    renderTurn(turn);
+    if (turn.status === "too_short") showError("Câu trả lời quá ngắn (dưới 5 từ). Mời anh nói lại đầy đủ hơn.");
+  } catch (e) { showError(e.message); $("#status").insertAdjacentHTML("beforeend", warn); }
+  refreshUsage();
+}
+
+// ------------------------------------------------------------ thẻ kết quả một lượt
+function scoreRow(label, v) { return `<div class="sc"><span>${label}</span><b class="c-${cls(v)}">${fmt(v)}</b></div>`; }
+function wordsHtml(words) {
+  return `<div class="words">${(words || []).map(w => {
+    const et = w.error_type && w.error_type !== "None" ? w.error_type : "";
+    const ph = (w.bad_phonemes || []).map(p => `/${p.ipa}/ ${Math.round(p.score)}`).join(", ");
+    const tip = `${w.word}: ${fmt(w.accuracy)}${et ? " · " + et : ""}${ph ? " · âm kém: " + ph : ""}`;
+    return `<span class="w ${et === "Omission" || et === "Insertion" ? et : cls(w.accuracy)}" title="${esc(tip)}">${esc(w.word)}</span>`;
+  }).join(" ")}</div>
+  <div class="legend">Xanh ≥ 80 · Vàng 60–79 · Đỏ &lt; 60${isQA() ? "" : " · gạch ngang = bỏ sót · viền đứt = chèn thêm"} · Rê chuột vào từ để xem âm sai</div>`;
+}
+function badWordsHtml(words) {
+  const bad = (words || []).filter(w => (w.accuracy ?? 100) < 80 && w.error_type !== "Omission" && w.error_type !== "Insertion")
+    .sort((a, b) => a.accuracy - b.accuracy).slice(0, 8);
+  if (!bad.length) return "";
+  return `<div class="small"><b>Từ sai:</b> ${bad.map(w => `${esc(w.word)} (${fmt(w.accuracy)}${w.bad_phonemes.length ? ": " + w.bad_phonemes.map(p => "/" + esc(p.ipa) + "/").join(" ") : ""})`).join(" · ")}</div>`;
+}
+function turnCardHtml(t, showActions = true) {
+  const a = t.azure || {}, s = a.sentence || {};
+  const prosody = s.prosody == null ? "" : scoreRow("Ngữ điệu", s.prosody);
+  const complete = s.completeness == null ? "" : scoreRow("Đầy đủ", s.completeness);
+  return `<div class="row"><span class="tag">Câu ${t.q_idx + 1}</span><b>${esc(t.prompt)}</b></div>
+    ${t.status === "too_short" ? `<div class="warnbox">Câu trả lời quá ngắn, không gửi Claude chấm.</div>` : ""}
+    <div class="scores">
+      <div class="group"><h4>Phát âm (Azure)</h4>${scoreRow("Điểm tổng", s.pron_score)}${scoreRow("Chính xác", s.accuracy)}${scoreRow("Trôi chảy", s.fluency)}${prosody}${complete}</div>
+      <div class="group claude">${claudeHtml(t)}</div>
+    </div>
+    <h4 style="margin:12px 0 4px">${isQAmode(t) ? "Anh đã nói" : "Câu mẫu, tô theo cách anh đọc"}</h4>
+    ${wordsHtml(a.words)}${badWordsHtml(a.words)}
+    ${showActions ? `<div class="row">
+      <button class="btn" data-act="q">🔊 Nghe lại ${isQAmode(t) ? "câu hỏi" : "câu mẫu"}</button>
+      ${t.wav ? `<button class="btn" data-act="mine">▶ Nghe giọng mình</button>` : ""}
+      ${t.claude && t.claude.corrected ? `<button class="btn" data-act="fix">🔊 Nghe câu sửa</button>` : ""}
+      <button class="btn" data-act="again">🎤 Nói lại câu này</button></div>` : ""}`;
+}
+function isQAmode(t) { return !t.reference_text; }
+function claudeHtml(t) {
+  if (!isQAmode(t)) return `<h4>Ngôn ngữ (Claude)</h4><div class="mute small">Chế độ đọc theo câu mẫu chỉ chấm phát âm.</div>`;
+  return `<h4>Ngôn ngữ (Claude)</h4><div class="mute small">Chưa có nhận xét của Claude.</div>`;
+}
+function renderTurn(t) {
+  let el = document.getElementById("turn-" + t.id);
+  if (!el) {
+    el = document.createElement("div");
+    el.className = "card"; el.id = "turn-" + t.id;
+    $("#turns").prepend(el);
+  }
+  el.innerHTML = turnCardHtml(t);
+  el.querySelectorAll("[data-act]").forEach(b => b.onclick = () => {
+    const act = b.dataset.act;
+    if (act === "q") playTTS(t.prompt);
+    else if (act === "fix") playTTS(t.claude.corrected);
+    else if (act === "mine") playUrl("/api/recording/" + t.id);
+    else if (act === "again") { showItem(t.q_idx, false); window.scrollTo({ top: 0, behavior: "smooth" }); doRecord(); }
+  });
+}
+
+// ------------------------------------------------------------ nút
+$("#btnRec").onclick = doRecord;
+$("#btnListen").onclick = () => playTTS(curText());
+$("#btnSlow85").onclick = () => playTTS(curText(), "0.85");
+$("#btnSlow70").onclick = () => playTTS(curText(), "0.7");
+$("#btnNext").onclick = () => { if (!Rec.active && S.idx < S.items.length - 1) showItem(S.idx + 1); };
+$("#btnQuit").onclick = () => { if (Rec.active) Rec.stopNow = true; Player.audio.pause(); show("home"); };
+$("#btnFinish").onclick = () => { $("#report").innerHTML = `<div class="card mute">Phần tổng kết đang được làm.</div>`; };
+document.querySelectorAll("nav button").forEach(b => b.onclick = () => {
+  document.querySelectorAll("nav button").forEach(x => x.classList.toggle("on", x === b));
+  for (const t of ["practice", "history", "progress"]) $("#tab-" + t).classList.toggle("hidden", t !== b.dataset.tab);
+});
+
+renderHome();
+loadVoices().catch(e => alert(e.message));
+refreshUsage();
+</script>
+</body>
+</html>

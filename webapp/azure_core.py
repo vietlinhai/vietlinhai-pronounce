@@ -1,0 +1,213 @@
+"""Phần gọi Azure (chấm phát âm + TTS) tách từ server.py cho web app. Không dùng sounddevice/mcp."""
+from __future__ import annotations
+
+import json
+import os
+import threading
+import wave
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+import azure.cognitiveservices.speech as speechsdk
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parent.parent
+LANG = "en-US"
+
+VOICES = [
+    {"voice": "en-US-AndrewNeural", "gender": "nam", "note": "ấm, tự nhiên (mặc định)"},
+    {"voice": "en-US-BrianNeural", "gender": "nam", "note": "trẻ, thân thiện"},
+    {"voice": "en-US-GuyNeural", "gender": "nam", "note": "rõ ràng, kiểu đọc tin"},
+    {"voice": "en-US-DavisNeural", "gender": "nam", "note": "trầm, điềm tĩnh"},
+    {"voice": "en-US-ChristopherNeural", "gender": "nam", "note": "chững chạc"},
+    {"voice": "en-US-AvaNeural", "gender": "nữ", "note": "tự nhiên"},
+    {"voice": "en-US-EmmaNeural", "gender": "nữ", "note": "vui vẻ, rõ chữ"},
+    {"voice": "en-US-JennyNeural", "gender": "nữ", "note": "thân thiện"},
+    {"voice": "en-US-AriaNeural", "gender": "nữ", "note": "chuyên nghiệp"},
+    {"voice": "en-US-MichelleNeural", "gender": "nữ", "note": "nhẹ nhàng"},
+]
+VOICE_IDS = {v["voice"] for v in VOICES}
+
+
+class FriendlyError(Exception):
+    """Lỗi có thông điệp tiếng Việt để hiện thẳng cho anh Linh."""
+
+
+class AzureGenericError(FriendlyError):
+    pass
+
+
+def _speech_config() -> speechsdk.SpeechConfig:
+    load_dotenv(ROOT / ".env", override=True)  # đọc lại mỗi lần: đổi key không cần khởi động lại
+    key = os.getenv("AZURE_SPEECH_KEY", "").strip()
+    region = os.getenv("AZURE_SPEECH_REGION", "southeastasia").strip()
+    if not key:
+        raise FriendlyError("Chưa có AZURE_SPEECH_KEY trong file .env ở thư mục gốc.")
+    return speechsdk.SpeechConfig(subscription=key, region=region)
+
+
+def _raise_azure_error(code, text: str | None, kind: str) -> None:
+    text = text or ""
+    low = text.lower()
+    if code == speechsdk.CancellationErrorCode.TooManyRequests or "429" in text or "quota" in low:
+        if kind == "tts":
+            raise FriendlyError("Hết hạn mức đọc (TTS) miễn phí tháng này hoặc gọi quá dồn dập (Azure trả 429). App không tự thử lại.")
+        raise FriendlyError(
+            "Hết 5 giờ chấm miễn phí tháng này hoặc gọi quá dồn dập (Azure trả 429). "
+            "App không tự thử lại; nếu vừa bấm liên tục thì chờ 1 phút rồi bấm lại."
+        )
+    if code == speechsdk.CancellationErrorCode.AuthenticationFailure or "401" in text or "403" in text:
+        raise FriendlyError("Azure từ chối key (sai key hoặc sai region). Kiểm tra lại file .env.")
+    if code == speechsdk.CancellationErrorCode.ConnectionFailure:
+        raise FriendlyError("Không kết nối được Azure. Kiểm tra mạng rồi thử lại.")
+    raise AzureGenericError(f"Azure lỗi ({code}): {text[:300]}")
+
+
+def wav_seconds(path: Path) -> float:
+    with wave.open(str(path), "rb") as w:
+        return w.getnframes() / float(w.getframerate() or 1)
+
+
+def _run_assessment(wav_path: Path, reference_text: str, use_prosody: bool):
+    scripted = bool(reference_text.strip())
+    cfg = _speech_config()
+    cfg.speech_recognition_language = LANG
+    audio_cfg = speechsdk.audio.AudioConfig(filename=str(wav_path))
+    rec = speechsdk.SpeechRecognizer(speech_config=cfg, audio_config=audio_cfg)
+    pa = speechsdk.PronunciationAssessmentConfig(
+        reference_text=reference_text.strip(),
+        grading_system=speechsdk.PronunciationAssessmentGradingSystem.HundredMark,
+        granularity=speechsdk.PronunciationAssessmentGranularity.Phoneme,
+        enable_miscue=scripted,
+    )
+    pa.phoneme_alphabet = "IPA"
+    prosody_on = False
+    if use_prosody:
+        try:
+            pa.enable_prosody_assessment()
+            prosody_on = True
+        except Exception:
+            prosody_on = False
+    pa.apply_to(rec)
+
+    segments: list[dict] = []
+    errors: list[tuple] = []
+    done = threading.Event()
+
+    def on_recognized(evt):
+        if evt.result.reason == speechsdk.ResultReason.RecognizedSpeech:
+            raw = evt.result.properties.get(speechsdk.PropertyId.SpeechServiceResponse_JsonResult)
+            if raw:
+                segments.append(json.loads(raw))
+
+    def on_canceled(evt):
+        if evt.reason == speechsdk.CancellationReason.Error:
+            errors.append((evt.error_code, evt.error_details))
+        done.set()
+
+    rec.recognized.connect(on_recognized)
+    rec.canceled.connect(on_canceled)
+    rec.session_stopped.connect(lambda _e: done.set())
+    rec.start_continuous_recognition()
+    done.wait(timeout=240)
+    rec.stop_continuous_recognition()
+    del rec, audio_cfg
+    if errors:
+        _raise_azure_error(errors[0][0], errors[0][1], "stt")
+    return segments, prosody_on
+
+
+def _summarize(segments: list[dict], reference_text: str, prosody_on: bool) -> dict:
+    scripted = bool(reference_text.strip())
+    texts, words, seg_scores = [], [], []
+    for s in segments:
+        nb = (s.get("NBest") or [{}])[0]
+        texts.append(s.get("DisplayText") or nb.get("Display", ""))
+        spa = nb.get("PronunciationAssessment", {})
+        nb_words = nb.get("Words", [])
+        dur = sum(w.get("Duration", 0) for w in nb_words) or s.get("Duration", 1) or 1
+        seg_scores.append((spa, dur))
+        for w in nb_words:
+            wpa = w.get("PronunciationAssessment", {})
+            bad = []
+            for p in w.get("Phonemes", []) or []:
+                sc = (p.get("PronunciationAssessment") or {}).get("AccuracyScore")
+                if sc is not None and sc < 60:
+                    bad.append({"ipa": p.get("Phoneme"), "score": sc})
+            words.append(
+                {
+                    "word": w.get("Word"),
+                    "accuracy": wpa.get("AccuracyScore"),
+                    "error_type": wpa.get("ErrorType", "None"),
+                    "bad_phonemes": bad,
+                }
+            )
+
+    def wavg(key: str):
+        vals = [(pa.get(key), d) for pa, d in seg_scores if pa.get(key) is not None]
+        if not vals:
+            return None
+        tot = sum(d for _, d in vals) or 1
+        return round(sum(v * d for v, d in vals) / tot, 1)
+
+    return {
+        "mode": "scripted" if scripted else "unscripted",
+        "reference_text": reference_text.strip() or None,
+        "recognized_text": " ".join(t for t in texts if t).strip(),
+        "sentence": {
+            "accuracy": wavg("AccuracyScore"),
+            "fluency": wavg("FluencyScore"),
+            "completeness": wavg("CompletenessScore") if scripted else None,
+            "prosody": wavg("ProsodyScore") if prosody_on else None,
+            "pron_score": wavg("PronScore"),
+        },
+        "words": words,
+    }
+
+
+def assess(wav_path: Path, reference_text: str = "", on_billed=None) -> dict:
+    """Chấm file WAV 16 kHz mono. on_billed(seconds) được gọi mỗi lần thực sự gửi audio lên Azure."""
+    secs = wav_seconds(wav_path)
+    try:
+        if on_billed:
+            on_billed(secs)
+        segments, prosody_on = _run_assessment(wav_path, reference_text, use_prosody=True)
+    except AzureGenericError:
+        # Prosody không chạy được -> thử lại đúng 1 lần không prosody.
+        if on_billed:
+            on_billed(secs)
+        segments, prosody_on = _run_assessment(wav_path, reference_text, use_prosody=False)
+    result = _summarize(segments, reference_text, prosody_on) if segments else None
+    if not result or (not result["recognized_text"] and not result["words"]):
+        raise FriendlyError("Azure không nhận ra lời nói (nói quá nhỏ, quá ngắn, hoặc không phải tiếng Anh). Mời anh nói lại.")
+    return result
+
+
+def synthesize_mp3(text: str, voice: str, rate: str) -> bytes:
+    cfg = _speech_config()
+    cfg.set_speech_synthesis_output_format(speechsdk.SpeechSynthesisOutputFormat.Audio24Khz48KBitRateMonoMp3)
+    synth = speechsdk.SpeechSynthesizer(speech_config=cfg, audio_config=None)
+    ssml = (
+        "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>"
+        f"<voice name='{escape(voice, {chr(39): '&apos;'})}'><prosody rate='{rate}'>{escape(text)}</prosody></voice></speak>"
+    )
+    res = synth.speak_ssml_async(ssml).get()
+    if res.reason == speechsdk.ResultReason.Canceled:
+        d = res.cancellation_details
+        _raise_azure_error(d.error_code, d.error_details, "tts")
+    return res.audio_data
+
+
+def synthesize_wav16k(text: str, voice: str = "en-US-AndrewNeural") -> bytes:
+    """Chỉ dùng cho tự kiểm tra: đọc câu ra WAV 16 kHz mono."""
+    cfg = _speech_config()
+    cfg.set_speech_synthesis_output_format(speechsdk.SpeechSynthesisOutputFormat.Riff16Khz16BitMonoPcm)
+    synth = speechsdk.SpeechSynthesizer(speech_config=cfg, audio_config=None)
+    res = synth.speak_ssml_async(
+        "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>"
+        f"<voice name='{escape(voice)}'>{escape(text)}</voice></speak>"
+    ).get()
+    if res.reason == speechsdk.ResultReason.Canceled:
+        d = res.cancellation_details
+        _raise_azure_error(d.error_code, d.error_details, "tts")
+    return res.audio_data
