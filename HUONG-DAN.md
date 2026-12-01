@@ -42,3 +42,13 @@ Không khen chung chung, không giảng dài.
 - Ghi âm + kết quả: `D:\vietlinhai-pronounce\recordings\YYYY-MM-DD\HHMMSS-<mode>.wav|.json`
 - Key: `D:\vietlinhai-pronounce\.env` (không bao giờ in ra).
 - Chạy thử ngoài Claude: `.venv\Scripts\python.exe tools_test.py guided`
+
+## Web app luyện nói (chạy riêng, không cần MCP)
+
+- Mở: bấm đúp `chay-app.bat` (lần đầu tự tạo `.venv` và cài thư viện), trình duyệt mở `http://localhost:8765`. Đóng cửa sổ đen để tắt.
+- 5 chế độ: (1) hỏi đáp theo bộ câu hỏi đã lưu, (2) Claude sinh câu hỏi theo chủ đề, có hỏi nối tiếp, (3) nhại giọng, (4) luyện từ hay sai, (5) cặp âm dễ nhầm. Có tab Lịch sử (nghe lại bản ghi) và Tiến bộ.
+- Thu âm ngay trên trình duyệt (WAV 16 kHz mono), Azure chấm, Claude nhận xét chạy nền bằng `claude -p` (gói Max, tối đa 2 lệnh cùng lúc). Claude lỗi thì điểm Azure vẫn hiện, có nút thử lại.
+- Điểm buổi hỏi đáp = 50% phát âm Azure + 50% ngôn ngữ Claude (ngữ pháp, từ vựng, nội dung). Chế độ 3-5 chỉ tính phát âm.
+- Góc phải trên: số phút chấm và ký tự đọc đã dùng trong tháng so với hạn mức F0. TTS lưu cache ở `data/tts-cache/` nên nghe lại không tốn hạn mức.
+- Dữ liệu: `data/pronounce.db` (SQLite), bản ghi trong `recordings\YYYY-MM-DD\web-*.wav`. Cả hai không đưa lên git.
+- Code: `webapp/` (`app.py` Starlette, `azure_core.py`, `db.py`, `claude_cli.py`, `static/index.html`). Tự kiểm tra backend không cần mic: `.venv\Scripts\python.exe webapp\selftest.py`.
