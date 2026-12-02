@@ -70,10 +70,10 @@ const Settings = {
 async function refreshUsage() {
   try {
     const u = await api("/api/usage");
-    const m = u.stt_seconds / 60, ml = u.stt_limit / 60;
-    $("#usage").innerHTML = `<div class="side-foot-text">Hạn mức Azure tháng ${esc(u.month.slice(5))} (F0)<br>
-      Chấm ${m.toFixed(1)}/${ml} phút ${bar(m, ml, m / ml > .8 ? "bad" : "")}
-      Đọc ${(u.tts_chars / 1000).toFixed(1)}k/${u.tts_limit / 1000}k ký tự ${bar(u.tts_chars, u.tts_limit, u.tts_chars / u.tts_limit > .8 ? "bad" : "")}</div>`;
+    const stt = u.stt_seconds * 100 / u.stt_limit, tts = u.tts_chars * 100 / u.tts_limit, hi = Math.max(stt, tts);
+    const el = $("#usage");
+    el.innerHTML = `<span class="side-foot-text">Azure: chấm ${Math.round(stt)}% · đọc ${Math.round(tts)}%</span>${bar(hi, 100, hi > 80 ? "bad" : "")}`;
+    el.title = `Hạn mức Azure tháng ${u.month.slice(5)} (F0): chấm ${(u.stt_seconds / 60).toFixed(1)}/${u.stt_limit / 60} phút, đọc ${(u.tts_chars / 1000).toFixed(1)}k/${u.tts_limit / 1000}k ký tự. Bấm để xem chi tiết.`;
     return u;
   } catch {}
 }
@@ -210,27 +210,44 @@ const MODES = {
   listen: { name: "Nghe", desc: "Nghe chép chính tả: Azure đọc từng câu, anh gõ lại, rồi nói lại câu đó để chấm phát âm.", base: "nghe", icon: "headphones" },
   read: { name: "Đọc to", desc: "Dán một đoạn văn hoặc để Claude soạn, đọc từng câu, Azure chấm và tô màu từng từ trên đoạn.", base: "doc", icon: "book" },
 };
+// group: tiêu đề nhóm hiện trước mục đó; children: mục con, hiện thành thanh tab ở đầu trang; foot: nằm sát chân menu
 const NAV = [
   { path: "", label: "Trang chủ", icon: "home" },
-  { path: "phong-van", label: "Phỏng vấn", icon: "briefcase" },
+  { path: "phong-van", label: "Phỏng vấn", icon: "briefcase", group: "Luyện nói" },
   { path: "giao-tiep", label: "Giao tiếp", icon: "chat" },
-  { path: "phat-am", label: "Phát âm", icon: "wave", children: [
+  { path: "nghe", label: "Nghe", icon: "headphones" },
+  { path: "doc", label: "Đọc to", icon: "book" },
+  { path: "phat-am", label: "Phát âm", icon: "wave", group: "Luyện sửa lỗi", children: [
     { path: "phat-am/so-tu", label: "Sổ từ phát âm" }, { path: "phat-am/cap-am", label: "Cặp âm dễ nhầm" }, { path: "phat-am/nhai-giong", label: "Nhại giọng" }] },
   { path: "cau-truc", label: "Cấu trúc câu", icon: "blocks", children: [
     { path: "cau-truc/so", label: "Sổ cấu trúc câu" }, { path: "cau-truc/on-tap", label: "Ôn tập" }] },
-  { path: "nghe", label: "Nghe", icon: "headphones" },
-  { path: "doc", label: "Đọc to", icon: "book" },
-  { path: "tien-do", label: "Tiến độ", icon: "chart" },
+  { path: "tien-do", label: "Tiến độ", icon: "chart", group: "Theo dõi" },
   { path: "lich-su", label: "Lịch sử", icon: "clock" },
-  { path: "cai-dat", label: "Cài đặt", icon: "gear" },
+  { path: "cai-dat", label: "Cài đặt", icon: "gear", foot: true },
 ];
 function renderNav() {
-  const link = (it, top) => `<a class="nav-item" href="#/${it.path}${it.children ? "/" + it.children[0].path.split("/")[1] : ""}" data-path="${it.path}" title="${esc(it.label)}">
-    ${top ? ico(it.icon) : ""}<span class="nav-label">${esc(it.label)}</span></a>`;
-  $("#nav").innerHTML = NAV.map(it => link(it, true) + (it.children ? `<div class="nav-sub">${it.children.map(c => link(c)).join("")}</div>` : "")).join("");
+  const link = it => `${it.group ? `<div class="nav-group">${esc(it.group)}</div>` : ""}<a class="nav-item${it.foot ? " nav-foot" : ""}" href="#/${it.children ? it.children[0].path : it.path}" data-path="${it.path}" title="${esc(it.label)}">
+    ${ico(it.icon)}<span class="nav-label">${esc(it.label)}</span>${it.children ? `<span class="nav-badge hidden" data-badge="${it.path}"></span>` : ""}</a>`;
+  $("#nav").innerHTML = NAV.map(link).join("");
   $("#collapse").innerHTML = ico("chevrons", 18);
   $("#collapse").onclick = () => { store.set("sideMin", store.get("sideMin") === "1" ? "0" : "1"); applySide(); };
 }
+// số đến hạn cạnh Phát âm / Cấu trúc câu trên menu
+async function refreshBadges() {
+  let h;
+  try { h = await api("/api/home"); } catch { return; }
+  for (const [p, n, what] of [["phat-am", h.words_due.length, "từ cần luyện"], ["cau-truc", h.grammar_due, "cấu trúc cần ôn"]]) {
+    const b = $(`[data-badge="${p}"]`);
+    b.textContent = n > 99 ? "99+" : n; b.title = `${n} ${what} hôm nay`;
+    b.classList.toggle("hidden", !n);
+  }
+}
+// thanh tab mục con ở đầu trang Phát âm / Cấu trúc câu
+const subTabs = path => {
+  const it = NAV.find(n => n.children && path.startsWith(n.path + "/"));
+  return it ? `<nav class="subtabs" aria-label="${esc(it.label)}">${it.children.map(c =>
+    `<a class="chip ${path === c.path ? "on" : ""}" href="#/${c.path}"${path === c.path ? ` aria-current="page"` : ""}>${esc(c.label)}</a>`).join("")}</nav>` : "";
+};
 const applySide = () => document.body.classList.toggle("side-min", store.get("sideMin") === "1" || innerWidth < 900);
 addEventListener("resize", applySide);
 function highlightNav(path) {
@@ -253,6 +270,7 @@ function leaveRun() {
 async function route() {
   const path = curPath();
   highlightNav(path);
+  refreshBadges();
   const run = path.match(/^(.+)\/buoi\/(\d+)(?:\/([\w-]+))?$/);
   if (run) return openRun(+run[2], run[3]);
   leaveRun();
@@ -301,7 +319,7 @@ async function renderHome() {
 const SETUP = {};
 function renderSetup(mode) {
   const m = MODES[mode];
-  view().innerHTML = `<div class="page">${pageHead(m.name, m.desc)}${m.base.startsWith("phat-am/") ? pronTabs(m.base) : ""}<div class="card" id="setupCard"><div id="setupBody">${'<div class="skel w-80"></div>'.repeat(3)}</div><div id="setupErr"></div></div></div>`;
+  view().innerHTML = `<div class="page">${subTabs(m.base)}${pageHead(m.name, m.desc)}<div class="card" id="setupCard"><div id="setupBody">${'<div class="skel w-80"></div>'.repeat(3)}</div><div id="setupErr"></div></div></div>`;
   return Promise.resolve(SETUP[mode]($("#setupBody"))).catch(setupError);
 }
 function setupError(e) { const b = $("#setupErr"); if (b) b.innerHTML = e ? `<div class="alert error">${esc(e.message || e)}</div>` : ""; }
@@ -322,7 +340,7 @@ SETUP.script = async body => {
       <label class="field">Số câu<input id="setCount" type="number" min="1"></label>
     </div>
     <div class="row"><button class="btn btn-sm" id="setEdit">Sửa bộ</button><button class="btn btn-sm" id="setNew">+ Bộ mới</button><button class="btn btn-sm btn-danger" id="setDel">Xoá bộ</button></div>
-    <div id="setEditor" class="hidden card tight" style="margin-top:12px;box-shadow:none;background:#f8fafc">
+    <div id="setEditor" class="hidden card tight" style="margin-top:12px;box-shadow:none;background:var(--surface-2)">
       <label class="field">Tên bộ<input id="setName"></label>
       <label class="field" style="margin-top:12px">Câu hỏi (mỗi dòng một câu)<textarea id="setText"></textarea></label>
       <div class="row"><button class="btn btn-primary btn-sm" id="setSave">Lưu bộ</button><button class="btn btn-sm" id="setCancel">Huỷ</button></div>
@@ -423,7 +441,7 @@ const splitSentences = text => text.split(/\n+|(?<=[.!?]["”')]?)\s+/).map(s =>
 SETUP.read = body => {
   body.innerHTML = `<label class="field">Đoạn văn (bài LinkedIn, email, kịch bản video...)
       <textarea id="rdText" style="min-height:180px" placeholder="Dán đoạn văn tiếng Anh vào đây, hoặc để Claude soạn ở dưới."></textarea></label>
-    <div class="card tight" style="box-shadow:none;background:#f8fafc;margin-top:12px"><div class="form-grid">
+    <div class="card tight" style="box-shadow:none;background:var(--surface-2);margin-top:12px"><div class="form-grid">
       <label class="field">Chủ đề<select id="rdTopic">${opts(TOPICS, store.get("rdTopic", "ai"))}</select></label>
       <label class="field">Loại<select id="rdStyle">${opts(STYLES, store.get("rdStyle", "linkedin"))}</select></label>
       <label class="field">Độ khó<select id="rdLevel">${opts(LEVELS, store.get("rdLevel", "medium"))}</select></label></div>
@@ -446,8 +464,6 @@ SETUP.read = body => {
 };
 
 // ============================================================ Sổ từ phát âm
-const pronTabs = path => `<div class="row" style="margin-bottom:16px">${NAV.find(n => n.path === "phat-am").children
-  .map(c => `<a class="chip ${c.path === path ? "on" : ""}" href="#/${c.path}">${esc(c.label)}</a>`).join("")}</div>`;
 const WST = { learning: ["Cần luyện", "bad"], near: ["Gần đạt", "mid"], mastered: ["Đã đúng", "ok"] };
 const WB = { q: "", date: "", day: "", ph: "", status: "", sort: "errors" };  // bộ lọc giữ nguyên khi quay lại sổ
 async function startWordbook(json) {
@@ -456,21 +472,21 @@ async function startWordbook(json) {
 }
 async function renderWordbook() {
   const P = "phat-am/so-tu";
-  view().innerHTML = `<div class="page">${pageHead("Sổ từ phát âm")}${pronTabs(P)}${skeleton(3)}</div>`;
+  view().innerHTML = `<div class="page">${subTabs(P)}${pageHead("Sổ từ phát âm")}${skeleton(3)}</div>`;
   const { words: ws, today } = await api("/api/wordbook");
   if (curPath() !== P) return;
   const due = ws.filter(w => w.due);
   const head = pageHead("Sổ từ phát âm", "Từ nào Azure chấm sai khi anh nói (Phỏng vấn, Giao tiếp, Ôn cấu trúc, Nhại giọng...) tự ghi vào đây. Luyện đến khi đúng thì thôi.",
     `<button class="btn btn-primary" id="wbGo" ${due.length ? "" : "disabled"}>${ico("mic", 18)} Luyện các từ cần luyện${due.length ? ` (${Math.min(10, due.length)})` : ""}</button>`);
   if (!ws.length) {
-    view().innerHTML = `<div class="page">${head}${pronTabs(P)}<div class="card">${empty("target", "Sổ từ đang trống",
+    view().innerHTML = `<div class="page">${subTabs(P)}${head}<div class="card">${empty("target", "Sổ từ đang trống",
       "Luyện một buổi Phỏng vấn, Giao tiếp hoặc Nhại giọng. Từ nào Azure chấm dưới 70 sẽ tự ghi vào đây.", `<a class="btn btn-primary" href="#/phong-van">Luyện phỏng vấn</a>`)}</div></div>`;
     return;
   }
   const phs = {};
   for (const w of ws) for (const p of w.phonemes) { phs[p.ipa] = `/${p.ipa}/`; if (p.final) phs[p.ipa + "|cuối"] = `/${p.ipa}/ ở cuối từ`; }
   const sel = (k, label, o) => `<label class="field">${label}<select id="w-${k}">${opts(o, WB[k])}</select></label>`;
-  view().innerHTML = `<div class="page">${head}${pronTabs(P)}
+  view().innerHTML = `<div class="page">${subTabs(P)}${head}
     <div class="card"><div class="alert info" style="margin-top:0"><b>Từ cần luyện hôm nay: ${due.length}</b> · tổng ${ws.length} từ, ${ws.filter(w => w.status === "mastered").length} đã đúng.
       Đạt một lượt = đọc từ đơn và đọc từ trong câu đều từ 85. Đạt 3 lượt liên tiếp, ở ít nhất 2 ngày khác nhau là Đã đúng. Nói sai lại khi luyện nói thì tự mở lại Cần luyện.</div>
       <div class="form-grid" style="grid-template-columns:repeat(auto-fill,minmax(170px,1fr))">
@@ -636,7 +652,8 @@ function renderRun() {
   view().innerHTML = `<div class="run" id="runRoot">
     <div class="run-top">
       <div class="row"><span class="chip cyan">${ico(m.icon, 14)} ${esc(m.name)}</span><span class="run-title">${esc(S.sess.topic)}</span><span class="spacer"></span>
-        <span class="run-count" id="runCount"></span></div>
+        <span class="run-count" id="runCount"></span>
+        <button class="btn btn-ghost btn-sm icon-btn" id="runKeys" aria-label="Phím tắt" data-tip="Space: nói / dừng · ← →: đổi câu · R: nói lại">?</button></div>
       <div class="bar"><i id="runBar"></i></div>
       <div class="dots" id="dots" role="tablist" aria-label="Các câu"></div>
     </div>
@@ -648,22 +665,21 @@ function renderRun() {
         <button class="btn btn-sm" id="qListen">${ico("speaker", 16)} Nghe</button>
         <button class="btn btn-sm" id="qSlow">${ico("speaker", 16)} Nghe chậm 0.7x</button>
       </div>
-      <div class="kbd-hint"><span><kbd>Space</kbd> nói / dừng</span><span><kbd>←</kbd> <kbd>→</kbd> đổi câu</span><span><kbd>R</kbd> nói lại</span></div>
     </div>
     <div id="result" class="result"></div>
   </div>
   <div class="dock" id="dock"><div class="dock-in">
     <div class="dock-left">
-      <button class="btn" id="dPrev" title="Câu trước (←)">${ico("left", 18)}<span class="lbl">Câu trước</span></button>
-      <button class="btn" id="dAgain" title="Nói lại (R)">${ico("redo", 18)}<span class="lbl">Nói lại</span></button>
+      <button class="btn" id="dPrev" aria-label="Câu trước" data-tip="Câu trước (←)">${ico("left", 18)}<span class="lbl">Câu trước</span></button>
+      <button class="btn" id="dAgain" aria-label="Nói lại" data-tip="Nói lại (R)">${ico("redo", 18)}<span class="lbl">Nói lại</span></button>
+      <div class="dock-state" id="dockState" aria-live="polite"></div>
     </div>
-    <button class="mic" id="dMic" aria-label="Bắt đầu nói">${ico("mic", 34)}</button>
+    <button class="mic" id="dMic" aria-label="Bắt đầu nói">${ico("mic", 28)}</button>
     <div class="dock-right">
-      <button class="btn" id="dMine" title="Nghe lại câu trả lời của tôi">${ico("play", 16)}<span class="lbl">Nghe lại tôi nói</span></button>
-      <button class="btn" id="dNext" title="Câu sau (→)"><span class="lbl">Câu sau</span>${ico("right", 18)}</button>
-      <button class="btn btn-ghost" id="dEnd" title="Kết thúc buổi">${ico("flag", 18)}<span class="lbl">Kết thúc buổi</span></button>
+      <button class="btn" id="dMine" aria-label="Nghe lại tôi nói" data-tip="Nghe lại tôi nói">${ico("play", 16)}<span class="lbl">Nghe lại tôi nói</span></button>
+      <button class="btn" id="dNext" aria-label="Câu sau" data-tip="Câu sau (→)"><span class="lbl">Câu sau</span>${ico("right", 18)}</button>
+      <button class="btn btn-ghost" id="dEnd" aria-label="Kết thúc buổi" data-tip="Kết thúc buổi">${ico("flag", 18)}<span class="lbl">Kết thúc buổi</span></button>
     </div>
-    <div class="dock-state" id="dockState" aria-live="polite"></div>
   </div></div>`;
   if (S.sess.settings.wb) {  // màn luyện một từ: đổi nhãn nút theo đề bài
     $("#qListen").innerHTML = `${ico("speaker", 16)} Nghe mẫu`;
@@ -677,6 +693,7 @@ function renderRun() {
   $("#dMic").onclick = doRecord;
   $("#dMine").onclick = () => { const t = viewedTurn(S.idx); if (t?.wav) Player.play("/api/recording/" + t.id); };
   $("#dEnd").onclick = finishSession;
+  $("#runKeys").onclick = () => toast("Phím tắt khi luyện: Space nói / dừng · ← → câu trước / sau · R nói lại câu đang xem.");
   $("#dots").onclick = e => { const d = e.target.closest(".dot"); if (d) goTo(+d.dataset.q); };
   $("#qHint").onclick = e => { const x = e.target.closest(".sent[data-q]"); if (x) goTo(+x.dataset.q); else if (e.target.closest("#dictCheck")) checkDict(); };
   $("#result").onclick = e => {
@@ -789,25 +806,27 @@ function renderDock() {
   $("#dMine").disabled = rec || !t?.wav;
   $("#dNext").disabled = rec || S.waitFollow;
   const wi = wbItem();
-  $("#dNext").innerHTML = last ? `<span class="lbl">Tổng kết</span>${ico("check", 18)}`
-    : `<span class="lbl">${wi ? (wi.kind === "word" ? "Đọc trong câu" : "Từ tiếp theo") : "Câu sau"}</span>${ico("right", 18)}`;
-  $("#dNext").title = last ? "Xem tổng kết buổi (→)" : "Câu sau (→)";
+  const nextLbl = last ? "Tổng kết" : wi ? (wi.kind === "word" ? "Đọc trong câu" : "Từ tiếp theo") : "Câu sau";
+  $("#dNext").innerHTML = `<span class="lbl">${nextLbl}</span>${ico(last ? "check" : "right", 18)}`;
+  $("#dNext").dataset.tip = last ? "Xem tổng kết buổi (→)" : nextLbl + " (→)";
+  $("#dNext").setAttribute("aria-label", nextLbl);
   $("#dEnd").disabled = rec;
   const mic = $("#dMic");
   mic.classList.toggle("rec", rec);
   mic.disabled = S.phase === "azure" || (isListen() && !S.dict[S.idx]);  // bài Nghe: chép xong mới nói lại
-  mic.innerHTML = ico(rec ? "stop" : "mic", rec ? 28 : 34);
+  mic.innerHTML = ico(rec ? "stop" : "mic", rec ? 22 : 28);
   mic.setAttribute("aria-label", rec ? "Dừng nói" : "Bắt đầu nói");
   const st = $("#dockState");
+  const setState = (html, tip) => { st.innerHTML = html; st.title = tip || st.textContent.trim(); };
   if (rec) {
-    if (!$("#wave")) st.innerHTML = `<span class="wave" id="wave">${"<i></i>".repeat(28)}</span><span class="timer" id="timer">0,0 s</span>
-      <span>Đang nghe... im ${S.sess.settings.whole ? 4 : 2} giây là tự dừng, hoặc bấm mic để dừng</span>`;
-  } else if (S.phase === "azure") st.innerHTML = `<span class="spin"></span> Đang chấm phát âm (Azure)...`;
-  else if (S.waitFollow) st.innerHTML = `<span class="spin"></span> Claude đang viết câu hỏi nối tiếp...`;
-  else if (t?.claude_status === "pending") st.innerHTML = `<span class="spin"></span> Claude đang phân tích câu trả lời... anh cứ sang câu tiếp`;
-  else if (Player.playing) st.innerHTML = `${ico("speaker", 16)} Đang phát...`;
-  else if (isListen() && !S.dict[S.idx]) st.innerHTML = `<span class="mute">Nghe câu, gõ lại vào ô rồi bấm Enter. Kiểm tra xong mới nói lại được.</span>`;
-  else st.innerHTML = `<span class="mute">${ts.length ? (last ? "Câu cuối rồi. Bấm Tổng kết để xem kết quả buổi." : "Bấm → để sang câu sau, hoặc R để nói lại.") : "Bấm mic hoặc phím Space để nói."}</span>`;
+    if (!$("#wave")) setState(`<span class="wave" id="wave">${"<i></i>".repeat(16)}</span><span class="timer" id="timer">0,0 s</span>
+      <span class="txt">Đang nghe, im ${S.sess.settings.whole ? 4 : 2} giây là tự dừng</span>`, `Đang nghe. Im ${S.sess.settings.whole ? 4 : 2} giây là tự dừng, hoặc bấm mic để dừng.`);
+  } else if (S.phase === "azure") setState(`<span class="spin"></span><span class="txt">Đang chấm phát âm (Azure)...</span>`);
+  else if (S.waitFollow) setState(`<span class="spin"></span><span class="txt">Claude đang viết câu nối tiếp...</span>`);
+  else if (t?.claude_status === "pending") setState(`<span class="spin"></span><span class="txt">Claude đang phân tích...</span>`, "Claude đang phân tích câu trả lời. Anh cứ sang câu tiếp.");
+  else if (Player.playing) setState(`${ico("speaker", 16)}<span class="txt">Đang phát...</span>`);
+  else if (isListen() && !S.dict[S.idx]) setState(`<span class="txt mute">Gõ câu nghe được rồi Enter</span>`, "Nghe câu, gõ lại vào ô rồi bấm Enter. Kiểm tra xong mới nói lại được.");
+  else setState(`<span class="txt mute">${ts.length ? (last ? "Câu cuối: bấm Tổng kết" : "→ câu sau, R nói lại") : "Bấm mic hoặc Space để nói"}</span>`);
 }
 
 const levels = [];
@@ -850,11 +869,18 @@ async function doRecord() {
   refreshUsage();
   if (!turn || S.sess?.id !== sessId) return;
   (S.turns[qIdx] ||= []).push(turn);
-  S.view[qIdx] = turn.id;  // kết quả mới thay vào chỗ cũ, không cuộn trang
+  S.view[qIdx] = turn.id;  // kết quả mới thay vào chỗ cũ
   if (turn.status === "too_short") toast(`Câu trả lời quá ngắn (dưới ${isReview() ? 3 : 5} từ). Mời anh nói lại đầy đủ hơn.`, "warn");
   else maybeFollowup(qIdx, prompt, turn.recognized_text);
   if (turn.claude_status === "pending") pollTurn(turn);
-  if (here()) { renderDots(); renderResult(); renderDock(); }
+  if (here()) { renderDots(); renderResult(); renderDock(); revealResult(); }
+}
+// Chấm xong: nếu khối kết quả nằm ngoài vùng nhìn thấy (khuất sau thanh dính đáy) thì cuộn mượt tới, không nhảy về đầu trang
+function revealResult() {
+  const el = $("#result"), top = $(".run-top"), dock = $("#dock");
+  if (!el || !top || !dock) return;
+  const y = el.getBoundingClientRect().top, minY = top.getBoundingClientRect().bottom, maxY = innerHeight - dock.offsetHeight - 120;
+  if (y < minY || y > maxY) scrollBy({ top: y - minY - 8, behavior: "smooth" });
 }
 
 function pollTurn(t) {
@@ -1061,20 +1087,20 @@ async function startReview(json) {
 
 const G = { q: "", date: "", day: "", topic: "", cat: "", status: "", group: "" };  // bộ lọc giữ nguyên khi quay lại sổ
 async function renderGrammar() {
-  view().innerHTML = `<div class="page">${pageHead("Sổ cấu trúc câu")}${skeleton(3)}</div>`;
+  view().innerHTML = `<div class="page">${subTabs("cau-truc/so")}${pageHead("Sổ cấu trúc câu")}${skeleton(3)}</div>`;
   const { patterns: ps, today } = await api("/api/grammar");
   if (curPath() !== "cau-truc/so") return;
   const due = ps.filter(p => p.due && p.due <= today).length;
   const head = pageHead("Sổ cấu trúc câu", "Mỗi lần anh nói sai cấu trúc trong Phỏng vấn hoặc Giao tiếp, Claude tự ghi vào đây.",
     `<a class="btn btn-primary" href="#/cau-truc/on-tap">${ico("redo", 18)} Ôn tập${due ? ` (${due} đến hạn)` : ""}</a>`);
   if (!ps.length) {
-    view().innerHTML = `<div class="page">${head}<div id="gBackfill"></div><div class="card">${empty("blocks", "Sổ đang trống", "Luyện một buổi Phỏng vấn hoặc Giao tiếp. Lỗi cấu trúc câu Claude tìm thấy sẽ tự ghi vào đây.",
+    view().innerHTML = `<div class="page">${subTabs("cau-truc/so")}${head}<div id="gBackfill"></div><div class="card">${empty("blocks", "Sổ đang trống", "Luyện một buổi Phỏng vấn hoặc Giao tiếp. Lỗi cấu trúc câu Claude tìm thấy sẽ tự ghi vào đây.",
       `<a class="btn btn-primary" href="#/phong-van">Luyện phỏng vấn</a>`)}</div></div>`;
     return drawBackfill();
   }
   const uniq = f => Object.fromEntries([...new Set(ps.flatMap(f))].filter(Boolean).sort().map(x => [x, x]));
   const sel = (k, label, o) => `<label class="field">${label}<select id="g-${k}">${opts(o, G[k])}</select></label>`;
-  view().innerHTML = `<div class="page">${head}<div id="gBackfill"></div>
+  view().innerHTML = `<div class="page">${subTabs("cau-truc/so")}${head}<div id="gBackfill"></div>
     <div class="card"><div class="alert info" style="margin-top:0"><b>Cần ôn hôm nay: ${due} cấu trúc</b> · tổng ${ps.length} cấu trúc, ${ps.filter(p => p.status === "known").length} đã thuộc.</div>
       <div class="form-grid" style="grid-template-columns:repeat(auto-fill,minmax(170px,1fr))">
         <label class="field">Tìm<input id="g-q" placeholder="Công thức, câu sai, câu đúng..." value="${esc(G.q)}"></label>
