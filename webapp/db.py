@@ -24,6 +24,29 @@ CREATE TABLE IF NOT EXISTS turns (
   status TEXT NOT NULL, claude TEXT, claude_status TEXT NOT NULL, wav TEXT, created TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS turns_session ON turns(session_id);
 CREATE TABLE IF NOT EXISTS usage (month TEXT PRIMARY KEY, stt_seconds REAL NOT NULL DEFAULT 0, tts_chars INTEGER NOT NULL DEFAULT 0);
+-- Sổ cấu trúc câu: một dòng mỗi cấu trúc (gộp theo pattern_key) + từng lần mắc. status: new | learning | known
+CREATE TABLE IF NOT EXISTS grammar_patterns (
+  id INTEGER PRIMARY KEY, pattern_key TEXT NOT NULL UNIQUE, pattern TEXT NOT NULL, category TEXT NOT NULL,
+  explanation_vi TEXT, examples TEXT, severity TEXT, n_mistakes INTEGER NOT NULL DEFAULT 0, last_mistake TEXT,
+  status TEXT NOT NULL DEFAULT 'new', streak INTEGER NOT NULL DEFAULT 0, last_pass_day TEXT, n_reviews INTEGER NOT NULL DEFAULT 0,
+  due TEXT, created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS grammar_mistakes (
+  id INTEGER PRIMARY KEY, pattern_id INTEGER NOT NULL REFERENCES grammar_patterns(id) ON DELETE CASCADE,
+  turn_id INTEGER REFERENCES turns(id) ON DELETE SET NULL, session_id INTEGER, original TEXT NOT NULL, corrected TEXT NOT NULL,
+  severity TEXT, prompt TEXT, topic TEXT, created TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS gm_pattern ON grammar_mistakes(pattern_id);
+CREATE INDEX IF NOT EXISTS gm_turn ON grammar_mistakes(turn_id);
+-- Sổ từ phát âm: một dòng mỗi từ (viết thường) + từng sự kiện (kind: error = nói sai khi luyện, word/sent = luyện từ đơn/trong câu).
+-- status: learning (Cần luyện) | near (Gần đạt) | mastered (Đã đúng) | ignored (Claude bảo không phải từ thật, không ghi nữa)
+CREATE TABLE IF NOT EXISTS pron_words (
+  id INTEGER PRIMARY KEY, word TEXT NOT NULL UNIQUE, ipa TEXT, syllables TEXT, meaning_vi TEXT, tip_vi TEXT, sentence TEXT,
+  info_tries INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'learning', streak INTEGER NOT NULL DEFAULT 0,
+  streak_day TEXT, last_pass_day TEXT, created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS pron_word_events (
+  id INTEGER PRIMARY KEY, word_id INTEGER NOT NULL REFERENCES pron_words(id) ON DELETE CASCADE,
+  turn_id INTEGER REFERENCES turns(id) ON DELETE SET NULL, session_id INTEGER, kind TEXT NOT NULL, score REAL,
+  phonemes TEXT, text TEXT, created TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS pwe_word ON pron_word_events(word_id);
 """
 
 
@@ -62,7 +85,7 @@ def row(r: sqlite3.Row | None) -> dict | None:
     if r is None:
         return None
     d = dict(r)
-    for k in ("questions", "settings", "items", "report", "azure", "claude"):
+    for k in ("questions", "settings", "items", "report", "azure", "claude", "examples", "syllables", "phonemes"):
         if d.get(k):
             d[k] = json.loads(d[k])
     return d

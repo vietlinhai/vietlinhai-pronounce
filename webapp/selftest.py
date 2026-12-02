@@ -18,8 +18,118 @@ pf = az.prosody_feedback([{**W("hi"), "prosody": ["Monotone"]}, {**W("there"), "
                          [(0, 30_000_000), (30_000_000, 60_000_000)])  # 2 từ trong 6 giây
 assert pf["monotone"] and pf["unexpected_break"] == ["there"] and pf["long_pauses"] == ["there"] and pf["wpm"] == 20, pf
 
+# Nói lại một câu: tổng buổi lấy lần điểm cao nhất, không phải lần cuối.
+T = lambda i, q, pron, st="ok": {"id": i, "q_idx": q, "pron": pron, "status": st, "claude_status": "none"}
+assert [t["id"] for t in webapp.final_turns([T(1, 0, 70), T(2, 0, 90), T(3, 0, 60), T(4, 1, None, "too_short"), T(5, 1, 50)])] == [2, 5]
+assert [t["id"] for t in webapp.final_turns([T(1, 0, 70), T(2, 0, None, "too_short")])] == [1]
+
+# Lịch ôn: đạt giãn 1, 3, 7, 14 ngày, đạt 4 ngày khác nhau là Thuộc; đạt lại cùng ngày không tính; sai về 1 ngày.
+import datetime as dt
+P = {"streak": 0, "status": "new", "due": None, "last_pass_day": None}
+for k, gap in enumerate((1, 3, 7, 14)):
+    day = dt.date(2026, 1, 1) + dt.timedelta(days=10 * k)
+    P = webapp.srs_next(P, True, day)
+    assert P["streak"] == k + 1 and P["due"] == (day + dt.timedelta(days=gap)).isoformat(), P
+assert P["status"] == "known" and webapp.srs_next(P, True, day) == P
+assert webapp.srs_next(P, False, day) == {"streak": 0, "status": "learning", "due": (day + dt.timedelta(days=1)).isoformat(), "last_pass_day": P["last_pass_day"]}
+
+
+def grammar_check(c, sid, wav_turn):
+    """Ghi lỗi vào sổ: cùng pattern_key thì gộp; chấm lại một lượt không nhân đôi; Thuộc mà sai lại thì về Đang học."""
+    M = lambda key, orig: {"original": orig, "corrected": "x", "pattern": "S + test", "pattern_key": key, "category": "khác",
+                           "explanation_vi": "", "examples": [], "severity": "nhẹ"}
+    t = webapp.db.one("SELECT t.*, s.mode, s.settings FROM turns t JOIN sessions s ON s.id=t.session_id WHERE t.id=?", (wav_turn,))
+    webapp.record_mistakes(t, [M("selftest-a", "one"), M("selftest-b", "two")])
+    webapp.record_mistakes(t, [M("selftest-a", "one again")])  # chấm lại: thay lỗi cũ, selftest-b biến mất
+    rows = {p["pattern_key"]: p for p in c.get("/api/grammar").json()["patterns"] if p["pattern_key"].startswith("selftest-")}
+    assert set(rows) == {"selftest-a"} and rows["selftest-a"]["n_mistakes"] == 1 and rows["selftest-a"]["mistakes"][0]["topic"] == "Phỏng vấn", rows
+    pid = rows["selftest-a"]["id"]
+    webapp.db.exec_("UPDATE grammar_patterns SET status='known', streak=4, due='2099-01-01' WHERE id=?", (pid,))
+    webapp.record_mistakes(t, [M("selftest-a", "one")])
+    p = webapp.db.one("SELECT * FROM grammar_patterns WHERE id=?", (pid,))
+    assert p["status"] == "learning" and p["streak"] == 0 and p["due"] == dt.date.today().isoformat(), p
+    assert c.get("/api/home").json()["grammar_due"] >= 1
+    webapp.db.exec_("DELETE FROM grammar_patterns WHERE pattern_key LIKE 'selftest-%'")
+
+
+# Sổ từ: đạt 3 lượt cùng một ngày chưa phải Đã đúng, cần thêm ngày khác; một lượt chưa đạt là về 0.
+d1, d2 = dt.date(2026, 3, 1), dt.date(2026, 3, 2)
+Wp = {"streak": 0, "streak_day": None, "status": "learning", "last_pass_day": None}
+for _ in range(3):
+    Wp = webapp.wb_next(Wp, True, d1)
+assert Wp["streak"] == 3 and Wp["status"] == "near", Wp
+assert webapp.wb_next(Wp, True, d2)["status"] == "mastered"
+assert webapp.wb_next(webapp.wb_next(Wp, True, d2), False, d2) == {"streak": 0, "streak_day": None, "status": "learning", "last_pass_day": "2026-03-02"}
+Wp = {"streak": 0, "streak_day": None, "status": "learning", "last_pass_day": None}
+for d in (d1, d2, dt.date(2026, 3, 3)):
+    Wp = webapp.wb_next(Wp, True, d)
+assert Wp["status"] == "mastered", Wp
+assert webapp.is_name("Thanks for having me, Renat.", "renat") and not webapp.is_name("Renat is here.", "renat")
+
+
+def wordbook_check(c, sid):
+    """Ghi từ sai tự động (bỏ từ ngắn, âm đệm, tên riêng, từ bỏ sót), mở lại từ Đã đúng; rồi luyện một từ thật bằng WAV Azure TTS."""
+    X = lambda w, acc, e="None", bad=(): {"word": w, "accuracy": acc, "error_type": e, "bad_phonemes": list(bad)}
+    t = {"id": None, "session_id": sid, "created": webapp.db.now(), "reference_text": None,
+         "recognized_text": "Um I think the selftestword is great, Selftestname said. Selftestskip.",
+         "azure": {"words": [X("um", 10), X("the", 20), X("selftestword", 50, bad=[{"ipa": "d", "score": 20, "final": True}]),
+                             X("selftestname", 30), X("selftestskip", 10, "Omission"), X("great", 95)]}}
+    assert webapp.record_word_errors(t) == 1
+    w = webapp.db.one("SELECT * FROM pron_words WHERE word='selftestword'")
+    assert w and not webapp.db.one("SELECT 1 FROM pron_words WHERE word IN ('selftestname','selftestskip','um','the','great')")
+    webapp.db.exec_("UPDATE pron_words SET status='mastered', streak=4 WHERE id=?", (w["id"],))
+    assert webapp.record_word_errors(t) == 0
+    w = webapp.db.one("SELECT * FROM pron_words WHERE id=?", (w["id"],))
+    assert w["status"] == "learning" and w["streak"] == 0, w
+    row = next(x for x in c.get("/api/wordbook").json()["words"] if x["word"] == "selftestword")
+    assert row["n_errors"] == 2 and row["phonemes"] == [{"ipa": "d", "final": True, "count": 2}] and row["said"][0]["text"] == "Um I think the selftestword is great, Selftestname said.", row
+    webapp.db.exec_("DELETE FROM pron_words WHERE word='selftestword'")
+
+    # luyện một từ: từ đơn đạt rồi đọc trong câu đạt -> 1 lượt; đọc lại câu không tính thêm
+    WORD, SENTW = "thoroughfare", "The main thoroughfare was busy this morning."
+    assert not webapp.db.one("SELECT 1 FROM pron_words WHERE word=?", (WORD,)), "sổ thật đã có từ test, đổi từ khác"
+    wid = webapp.db.exec_("INSERT INTO pron_words(word, ipa, sentence, created) VALUES (?,?,?,?)", (WORD, "/ˈθɝoʊˌfɛr/", SENTW, webapp.db.now()))
+    try:
+        ps = c.post("/api/wordbook/practice", json={"word_ids": [wid]}).json()["id"]
+        sess = c.get(f"/api/sessions/{ps}").json()
+        assert sess["items"] == [WORD, SENTW] and sess["settings"]["wb"][1]["kind"] == "sent", sess
+        say = lambda q, text: c.post("/api/assess", data={"session_id": ps, "q_idx": q, "prompt": text},
+                                     files={"audio": ("t.wav", az.synthesize_wav16k(text), "audio/wav")}).json()
+        t1 = say(0, WORD)
+        r1 = t1["claude"]
+        print("từ đơn:", r1["score"], " ".join(f"/{p['ipa']}/{p['score']:.0f}" for p in r1["phonemes"]))
+        assert r1["wb"] == "word" and r1["passed"] and r1["phonemes"] and t1["claude_status"] == "done", t1
+        r2 = say(1, SENTW)["claude"]
+        assert r2["passed"] and r2["srs"]["streak"] == 1 and r2["srs"]["status"] == "near", r2
+        assert "srs" not in say(1, SENTW)["claude"]
+        row = next(x for x in c.get("/api/wordbook").json()["words"] if x["word"] == WORD)
+        assert row["status"] == "near" and row["n_practice"] == 3 and not row["due"] and row["best_recent"] >= 85, row
+        assert WORD not in [w["word"] for w in c.get("/api/home").json()["words_due"]]
+        for t in c.get(f"/api/sessions/{ps}").json()["turns"]:
+            (webapp.ROOT / t["wav"]).unlink()
+        webapp.db.exec_("DELETE FROM sessions WHERE id=?", (ps,))
+    finally:
+        webapp.db.exec_("DELETE FROM pron_words WHERE id=?", (wid,))
+
+    # đọc sai: TTS đọc "sink" nhưng câu mẫu là "think" -> âm đầu điểm thấp; Azure có trả âm nghe ra thì in ra
+    tmp = webapp.ROOT / "data" / "selftest-sink.wav"
+    tmp.write_bytes(az.synthesize_wav16k("sink"))
+    try:
+        w = az.assess(tmp, "think")["words"][0]
+    finally:
+        tmp.unlink()
+    print("think đọc thành sink:", w["accuracy"], [(p["ipa"], p["score"], p.get("heard")) for p in w["phonemes"]])
+    assert w["phonemes"] and w["phonemes"][0]["score"] < 60, w
+    r = c.get("/api/tts", params={"text": "in", "ipa": "ˈɪn", "speed": "0.7"})
+    assert r.status_code == 200 and r.headers["content-type"] == "audio/mpeg", r.text[:200]
+
+
 c = TestClient(webapp.app)
 assert c.get("/").status_code == 200
+assert c.get("/static/app.js").status_code == 200 and c.get("/static/app.css").status_code == 200
+assert c.get("/static/../app.py").status_code == 404 and c.get("/static/x.js").status_code == 404
+h = c.get("/api/home").json()
+assert {"streak", "minutes_today", "turns_today", "weak_words", "words_due", "last"} <= h.keys(), h
 sid = c.post("/api/sessions", json={"mode": "script", "items": ["Tell me about yourself."]}).json()["id"]
 wav = az.synthesize_wav16k(SENT)
 r = c.post("/api/assess", data={"session_id": sid, "q_idx": 0, "prompt": "Tell me about yourself."},
@@ -30,6 +140,11 @@ print("recognized:", t["recognized_text"])
 print("pron/acc/flu/pros:", t["pron"], t["accuracy"], t["fluency"], t["prosody"], "status:", t["status"])
 assert "experience" in t["recognized_text"].lower() and t["pron"] is not None
 assert c.get(f"/api/recording/{t['id']}").status_code == 200
+grammar_check(c, sid, t["id"])
+wordbook_check(c, sid)
+assert c.get("/api/home").json()["minutes_today"] >= h["minutes_today"]
+rep = c.post(f"/api/sessions/{sid}/finish").json()["report"]
+assert rep["n_done"] == 1 and rep["score"] is not None, rep
 print("usage:", c.get("/api/usage").json())
 assert c.get("/api/sets").json(), "chưa nhập bộ câu hỏi từ cau-hoi-phong-van.md"
 (webapp.ROOT / t["wav"]).unlink()  # dọn buổi test khỏi lịch sử

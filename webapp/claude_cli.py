@@ -77,33 +77,112 @@ def _list(d: dict, key: str, n: int) -> None:
     d[key] = d[key][:n]
 
 
-async def eval_turn(question: str, answer: str, bad_words: list[dict]) -> dict:
+CATEGORIES = ("thì động từ", "mạo từ", "giới từ", "hoà hợp chủ vị", "trật tự từ", "danh từ số ít số nhiều", "câu hỏi",
+              "dịch kiểu tiếng Việt", "từ vựng chưa tự nhiên", "khác")
+SEVERITIES = ("nặng", "vừa", "nhẹ")
+
+
+def pattern_key(s: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", str(s).lower()).strip("-")[:60]
+
+
+def _mistakes(d: dict) -> None:
+    """Chuẩn hoá danh sách lỗi cấu trúc; bỏ mục thiếu trường chính thay vì làm hỏng cả nhận xét."""
+    out = []
+    for m in d.get("mistakes") or []:
+        if not isinstance(m, dict):
+            continue
+        key, orig, corr, pat = pattern_key(m.get("pattern_key", "")), str(m.get("original") or "").strip(), \
+            str(m.get("corrected") or "").strip(), str(m.get("pattern") or "").strip()
+        if not (key and orig and corr and pat):
+            continue
+        cat = str(m.get("category") or "").strip().lower()
+        sev = str(m.get("severity") or "").strip().lower()
+        ex = m.get("examples") if isinstance(m.get("examples"), list) else []
+        out.append({"original": orig[:300], "corrected": corr[:300], "pattern": pat[:200], "pattern_key": key,
+                    "category": cat if cat in CATEGORIES else "khác", "severity": sev if sev in SEVERITIES else "vừa",
+                    "explanation_vi": str(m.get("explanation_vi") or "").strip()[:1200],
+                    "examples": [str(x).strip()[:300] for x in ex if str(x).strip()][:2]})
+    d["mistakes"] = out[:5]
+
+
+async def eval_turn(question: str, answer: str, bad_words: list[dict], known_patterns: list[dict] = ()) -> dict:
     bad = "; ".join(
         f"{w['word']} ({w['accuracy']:.0f}" + (": " + " ".join("/" + p["ipa"] + "/" for p in w["bad_phonemes"]) if w["bad_phonemes"] else "") + ")"
         for w in bad_words
     ) or "(không có)"
+    known = "\n".join(f"- {p['pattern_key']}: {p['pattern']}" for p in known_patterns) or "(sổ còn trống)"
     prompt = f"""Chấm câu trả lời phỏng vấn tiếng Anh nói của anh Linh (người Việt). Câu trả lời là chữ do Azure nhận dạng giọng nói chép lại, nên bỏ qua chính tả và dấu câu; chỉ chấm ngữ pháp, từ vựng, nội dung.
 
 Câu hỏi: {question}
 Câu trả lời: {answer}
 Từ phát âm kém theo Azure (từ, điểm, âm kém IPA): {bad}
 
+Các cấu trúc đã có trong Sổ cấu trúc câu của anh Linh (pattern_key: công thức):
+{known}
+
 Trả về đúng một JSON theo schema:
 {{"grammar": số 0-100 (ngữ pháp),
  "vocab": số 0-100 (từ vựng và độ tự nhiên),
  "content": số 0-100 (đúng trọng tâm câu hỏi, đủ ý, có ví dụ cụ thể),
- "errors": [{{"wrong": "cụm sai, chép nguyên văn", "right": "cách nói đúng, tự nhiên", "note": "giải thích rất ngắn bằng tiếng Việt"}}],
+ "mistakes": [{{"original": "đoạn anh nói sai, chép nguyên văn",
+   "corrected": "câu đúng, tự nhiên kiểu Anh-Mỹ",
+   "pattern": "cấu trúc chuẩn dạng công thức, ví dụ S + have been + V-ing + for/since + time, I'm used to + V-ing, It depends on + N",
+   "pattern_key": "khoá ngắn tiếng Anh viết thường nối bằng gạch ngang, ví dụ present-perfect-continuous, used-to-ving, article-a-an-the",
+   "category": "một trong: {", ".join(CATEGORIES)}",
+   "explanation_vi": "2-4 câu tiếng Việt dễ hiểu: vì sao dùng như vậy",
+   "examples": ["2 câu ví dụ khác dùng đúng cấu trúc"],
+   "severity": "nặng (gây hiểu sai) | vừa | nhẹ (chỉ chưa tự nhiên)"}}],
  "corrected": "cả câu trả lời viết lại tự nhiên kiểu Anh-Mỹ, giữ ý và độ dài gần như cũ",
  "pron_tips": [{{"word": "từ", "ipa": "/IPA chuẩn Anh-Mỹ/", "tip": "mẹo phát âm cho người Việt, 1 câu"}}],
  "comment": "1-2 câu tiếng Việt về nội dung: thiếu gì, nên thêm ví dụ gì"}}
-Quy tắc: errors tối đa 5, chỉ lỗi thật, [] nếu không có lỗi. pron_tips chọn 1-3 từ sai nặng nhất trong danh sách Azure, [] nếu danh sách trống. Tiếng Việt ngắn gọn, gọi người học là "anh", không khen chung chung."""
+Quy tắc mistakes: tối đa 5, chỉ lỗi ngữ pháp hoặc diễn đạt thật, [] nếu không có. Bỏ qua chỗ nghi do Azure nhận dạng sai chữ (từ lạ, vô nghĩa, đồng âm). Cùng một cấu trúc với mục đã có trong sổ thì dùng lại đúng pattern_key cũ, không tạo khoá mới trùng nghĩa.
+pron_tips chọn 1-3 từ sai nặng nhất trong danh sách Azure, [] nếu danh sách trống. Tiếng Việt ngắn gọn, gọi người học là "anh", không khen chung chung."""
 
     def check(d):
         _score(d, "grammar", "vocab", "content")
-        _list(d, "errors", 5)
+        _mistakes(d)
         _list(d, "pron_tips", 3)
         d["corrected"] = str(d["corrected"])
         d["comment"] = str(d.get("comment") or "")
+        # giao diện và tổng kết buổi đọc "errors" dạng ngắn
+        d["errors"] = [{"wrong": m["original"], "right": m["corrected"], "note": m["explanation_vi"].split(". ")[0]} for m in d["mistakes"]]
+
+    return await ask_json(prompt, check)
+
+
+async def review_prompts(patterns: list[dict]) -> list[dict]:
+    """Mỗi cấu trúc một câu tiếng Việt để anh Linh dịch nói (bài ôn kiểu b)."""
+    lines = "\n".join(f"{i + 1}. {p['pattern']} (ví dụ: {'; '.join(p.get('examples') or [])})" for i, p in enumerate(patterns))
+    prompt = f"""Anh Linh (người Việt, làm marketing và nội dung về AI) đang ôn các cấu trúc câu tiếng Anh dưới đây.
+Với MỖI cấu trúc, viết một câu tiếng Việt tự nhiên, ngắn (dưới 20 từ), về công việc hoặc đời sống hằng ngày, mà khi dịch sang tiếng Anh bắt buộc phải dùng đúng cấu trúc đó. Kèm câu tiếng Anh đáp án.
+{lines}
+Trả về JSON: {{"items": [{{"vi": "...", "en": "..."}}]}} đúng {len(patterns)} mục, cùng thứ tự."""
+
+    def check(d):
+        _list(d, "items", len(patterns))
+        d["items"] = [{"vi": str(i["vi"]).strip(), "en": str(i["en"]).strip()} for i in d["items"]]
+        if len(d["items"]) < len(patterns) or not all(i["vi"] and i["en"] for i in d["items"]):
+            raise ValueError("thiếu câu")
+
+    return (await ask_json(prompt, check))["items"]
+
+
+async def grade_pattern(pattern: str, task: str, answer: str) -> dict:
+    """Chấm bài ôn kiểu b/c: anh Linh có dùng đúng cấu trúc không."""
+    prompt = f"""Anh Linh (người Việt) đang ôn cấu trúc câu tiếng Anh: {pattern}
+Đề bài: {task}
+Anh nói (chữ do Azure nhận dạng giọng nói chép lại, bỏ qua chính tả và dấu câu; bỏ qua lỗi nghi do nhận dạng sai chữ): {answer}
+
+Trả về JSON:
+{{"correct": true nếu anh dùng đúng cấu trúc và câu đúng ngữ pháp ở phần dùng cấu trúc, false nếu không dùng hoặc dùng sai,
+ "feedback": "1-2 câu tiếng Việt: đúng hay sai chỗ nào, gọi người học là anh",
+ "corrected": "câu của anh viết lại đúng và tự nhiên kiểu Anh-Mỹ, có dùng cấu trúc"}}"""
+
+    def check(d):
+        if not isinstance(d.get("correct"), bool):
+            raise ValueError("thiếu correct")
+        d["feedback"], d["corrected"] = str(d.get("feedback") or ""), str(d.get("corrected") or "")
 
     return await ask_json(prompt, check)
 
@@ -170,14 +249,36 @@ Trả về đúng một JSON:
     return await ask_json(prompt, check)
 
 
-async def word_sentences(words: list[str]) -> list[dict]:
-    prompt = f"""For each English word below, write one short natural American English sentence (6-10 words) that contains the word exactly as written.
-Words: {", ".join(words)}
-Return JSON: {{"items": [{{"word": "...", "sentence": "..."}}]}} in the same order."""
+async def word_info(words: list[str]) -> dict[str, dict]:
+    """Thông tin cho Sổ từ phát âm, hỏi một lần khi từ mới vào sổ. Trả {từ: info}; từ Claude bỏ sót thì không có trong kết quả."""
+    prompt = f"""Anh Linh (người Việt) đọc sai các từ tiếng Anh dưới đây khi luyện nói (Azure nhận dạng giọng nói và chấm phát âm).
+Với MỖI từ, trả thông tin phát âm kiểu Anh-Mỹ:
+{chr(10).join("- " + w for w in words)}
+
+Trả về JSON: {{"items": [{{"word": "từ, giữ nguyên như trên",
+  "valid": false nếu không phải từ tiếng Anh thật, là âm đệm (um, uh), hoặc là tên riêng lạ nhiều khả năng do Azure nhận dạng sai; true nếu là từ thật đáng luyện,
+  "ipa": "/phiên âm IPA Anh-Mỹ có dấu trọng âm ˈ/",
+  "syllables": [{{"text": "chữ của âm tiết", "ipa": "IPA của âm tiết, không dấu gạch chéo"}}],
+  "meaning_vi": "nghĩa tiếng Việt ngắn, dưới 8 từ",
+  "tip_vi": "mẹo phát âm cho người Việt, 1-2 câu, chỉ rõ âm hay sai (âm cuối, âm /θ/, trọng âm...)",
+  "sentence": "một câu tiếng Anh tự nhiên 6-10 từ chứa đúng từ này"}}]}}
+Từ có 1 âm tiết thì syllables có 1 mục."""
 
     def check(d):
-        _list(d, "items", len(words))
-        d["items"] = [{"word": str(i["word"]), "sentence": str(i["sentence"]).strip()} for i in d["items"] if i.get("sentence")]
+        _list(d, "items", len(words) + 5)
+        out = {}
+        for i in d["items"]:
+            w = str(i.get("word") or "").strip().lower()
+            if not w:
+                continue
+            if i.get("valid") is False:
+                out[w] = {"valid": False}
+                continue
+            syl = [{"text": str(s.get("text") or "")[:20], "ipa": str(s.get("ipa") or "").strip(" /")[:30]}
+                   for s in i.get("syllables") or [] if isinstance(s, dict) and s.get("text")]
+            out[w] = {"valid": True, "ipa": str(i["ipa"]).strip()[:60], "syllables": syl[:8], "meaning_vi": str(i.get("meaning_vi") or "")[:100],
+                      "tip_vi": str(i.get("tip_vi") or "")[:400], "sentence": str(i.get("sentence") or "").strip()[:200]}
+        d["items"] = out
 
     return (await ask_json(prompt, check))["items"]
 

@@ -27,6 +27,7 @@ REC_ROOT = ROOT / "recordings"
 TTS_CACHE = db.DATA / "tts-cache"
 SPEEDS = {"1": "0%", "0.85": "-15%", "0.7": "-30%"}
 MIN_WORDS = 5  # câu trả lời tự do ít hơn số từ này -> "quá ngắn", không gửi Claude
+MIN_REVIEW_WORDS = 3  # bài ôn cấu trúc: câu ngắn như "He doesn't like it" vẫn hợp lệ
 QA_MODES = ("script", "free")
 
 db.init()
@@ -68,7 +69,14 @@ def handle(fn):
 
 # ---------------------------------------------------------------- trang, giọng, TTS, hạn mức
 async def index(_r):
-    return FileResponse(HERE / "static" / "index.html")
+    return FileResponse(HERE / "static" / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+async def static(request: Request):
+    name = request.path_params["name"]
+    if name not in ("app.css", "app.js"):
+        return err("Không thấy file.", 404)
+    return FileResponse(HERE / "static" / name, headers={"Cache-Control": "no-cache"})  # sửa code là trình duyệt lấy bản mới
 
 
 async def voices(_r):
@@ -84,14 +92,16 @@ async def tts(request: Request):
     text = (request.query_params.get("text") or "").strip()[:3000]
     voice = request.query_params.get("voice") or "en-US-AndrewNeural"
     rate = SPEEDS.get(request.query_params.get("speed") or "1")
+    ipa = (request.query_params.get("ipa") or "").strip(" /")[:80]
     if not text:
         raise az.FriendlyError("Không có chữ để đọc.")
     if voice not in az.VOICE_IDS or rate is None:
         raise az.FriendlyError("Giọng hoặc tốc độ không hợp lệ.")
     TTS_CACHE.mkdir(parents=True, exist_ok=True)
-    path = TTS_CACHE / (hashlib.sha256(f"{text}|{voice}|{rate}".encode()).hexdigest()[:32] + ".mp3")
+    key = f"{text}|{voice}|{rate}" + (f"|{ipa}" if ipa else "")  # không có ipa thì giữ khoá cũ, cache cũ vẫn dùng được
+    path = TTS_CACHE / (hashlib.sha256(key.encode()).hexdigest()[:32] + ".mp3")
     if not path.exists():
-        data = await asyncio.to_thread(az.synthesize_mp3, text, voice, rate)
+        data = await asyncio.to_thread(az.synthesize_mp3, text, voice, rate, ipa)
         db.add_usage(tts_chars=len(text))
         path.write_bytes(data)
     return FileResponse(path, media_type="audio/mpeg", headers={"Cache-Control": "max-age=86400"})
@@ -177,16 +187,21 @@ def _check_wav(data: bytes) -> None:
 async def assess(request: Request):
     form = await request.form()
     sid, q_idx = int(form.get("session_id") or 0), int(form.get("q_idx") or 0)
-    sess = db.one("SELECT id, mode FROM sessions WHERE id=?", (sid,))
+    sess = db.one("SELECT id, mode, settings FROM sessions WHERE id=?", (sid,))
     if not sess:
         raise az.FriendlyError("Không thấy buổi luyện.")
+    review = sess["mode"] == "review"
+    wb = (sess["settings"] or {}).get("wb")  # buổi luyện Sổ từ phát âm
+    if (review or wb) and not 0 <= q_idx < len(sess["settings"]["review" if review else "wb"]):
+        raise az.FriendlyError("Không thấy câu này trong buổi.")
+    item = sess["settings"]["review"][q_idx] if review else None
     upload = form.get("audio")
     data = await upload.read() if upload else b""
     if len(data) > 25_000_000:
         raise az.FriendlyError("Bản ghi quá dài (tối đa khoảng 10 phút).")
     _check_wav(data)
     prompt = str(form.get("prompt") or "")[:5000]
-    ref = str(form.get("reference_text") or "")[:5000]
+    ref = item["ref"] if review else wb[q_idx]["text"] if wb else str(form.get("reference_text") or "")[:5000]  # bài ôn, sổ từ: câu mẫu lấy từ server
     day = REC_ROOT / dt.date.today().isoformat()
     day.mkdir(parents=True, exist_ok=True)
     wav = day / f"web-{dt.datetime.now():%H%M%S}-s{sid}-q{q_idx}.wav"
@@ -194,9 +209,9 @@ async def assess(request: Request):
 
     res = await asyncio.to_thread(az.assess, wav, ref, lambda s: db.add_usage(stt_seconds=s))
     s = res["sentence"]
-    short = not ref and len(res["recognized_text"].split()) < MIN_WORDS
+    short = not ref and len(res["recognized_text"].split()) < (MIN_REVIEW_WORDS if review else MIN_WORDS)
     status = "too_short" if short else "ok"
-    want_claude = sess["mode"] in QA_MODES and not short
+    want_claude = (sess["mode"] in QA_MODES or (review and not ref)) and not short
     tid = db.exec_(
         "INSERT INTO turns(session_id, q_idx, prompt, reference_text, recognized_text, azure, pron, accuracy, fluency,"
         " prosody, completeness, status, claude_status, wav, created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -206,6 +221,16 @@ async def assess(request: Request):
     )
     if want_claude:
         spawn(claude_turn(tid))
+    elif review and ref:  # bài a: đúng cấu trúc = nói đủ các từ của câu đúng, không chèn từ lạ
+        t = db.one("SELECT * FROM turns WHERE id=?", (tid,))
+        ok = (s["completeness"] or 0) >= 90 and not any(w["error_type"] == "Insertion" for w in res["words"])
+        db.exec_("UPDATE turns SET claude=?, claude_status='done' WHERE id=?",
+                 (db.js(review_result(t, item, ok, {"corrected": ref})), tid))
+    t = db.one("SELECT * FROM turns WHERE id=?", (tid,))
+    if wb:
+        db.exec_("UPDATE turns SET claude=?, claude_status='done' WHERE id=?", (db.js(wb_practice(t, wb[q_idx])), tid))
+    elif record_word_errors(t):
+        spawn(lookup_words())
     return JSONResponse(db.one("SELECT * FROM turns WHERE id=?", (tid,)))
 
 
@@ -216,19 +241,140 @@ def bad_words(words: list[dict], n: int = 6) -> list[dict]:
 
 
 async def claude_turn(tid: int) -> None:
-    t = db.one("SELECT * FROM turns WHERE id=?", (tid,))
+    t = db.one("SELECT t.*, s.mode, s.settings FROM turns t JOIN sessions s ON s.id=t.session_id WHERE t.id=?", (tid,))
     try:
-        res = await cc.eval_turn(t["prompt"], t["recognized_text"], bad_words(t["azure"]["words"]))
+        if t["mode"] == "review":
+            it = t["settings"]["review"][t["q_idx"]]
+            res = await cc.grade_pattern(it["pattern"], it["task"], t["recognized_text"])
+            res = review_result(t, it, res["correct"], res)
+        else:
+            known = db.q("SELECT pattern_key, pattern FROM grammar_patterns ORDER BY last_mistake DESC LIMIT 150")
+            res = await cc.eval_turn(t["prompt"], t["recognized_text"], bad_words(t["azure"]["words"]), known)
+            res["n_saved"] = record_mistakes(t, res["mistakes"])
         db.exec_("UPDATE turns SET claude=?, claude_status='done' WHERE id=?", (db.js(res), tid))
     except Exception as e:  # Claude lỗi gì cũng chỉ ảnh hưởng phần nhận xét, điểm Azure vẫn giữ
         db.exec_("UPDATE turns SET claude=?, claude_status='error' WHERE id=?", (db.js({"error": str(e)[:300]}), tid))
 
 
+# ---------------------------------------------------------------- Sổ cấu trúc câu + ôn ngắt quãng
+TOPIC_VI = {"job": "Phỏng vấn xin việc", "ai": "AI và công nghệ", "salary": "Thương lượng lương", "free": "Trao đổi tự do"}
+SEV_RANK = {"nặng": 0, "vừa": 1, "nhẹ": 2}
+INTERVALS = (1, 3, 7, 14, 30)  # đạt lần 1, 2, 3... thì ôn lại sau ngần ấy ngày
+KNOWN_AFTER = 4  # đạt 4 lần liên tiếp ở 4 ngày khác nhau -> Thuộc
+REVIEW_PRON = 70
+
+
+def record_mistakes(t: dict, mistakes: list[dict]) -> int:
+    """Ghi lỗi của một lượt vào sổ, gộp theo pattern_key. Chấm lại lượt này thì thay lỗi cũ, không nhân đôi."""
+    today = dt.date.today().isoformat()
+    old = [r["pattern_id"] for r in db.q("SELECT pattern_id FROM grammar_mistakes WHERE turn_id=?", (t["id"],))]
+    db.exec_("DELETE FROM grammar_mistakes WHERE turn_id=?", (t["id"],))
+    topic = "Phỏng vấn" if t["mode"] == "script" else TOPIC_VI.get((t["settings"] or {}).get("topic"), "Giao tiếp")
+    touched = set(old)
+    for m in mistakes:
+        p = db.one("SELECT * FROM grammar_patterns WHERE pattern_key=?", (m["pattern_key"],))
+        if not p:
+            pid = db.exec_("INSERT INTO grammar_patterns(pattern_key, pattern, category, explanation_vi, examples, severity, due, created)"
+                           " VALUES (?,?,?,?,?,?,?,?)", (m["pattern_key"], m["pattern"], m["category"], m["explanation_vi"],
+                                                         db.js(m["examples"]), m["severity"], today, db.now()))
+        else:
+            pid = p["id"]
+            sev = min(p["severity"] or "nhẹ", m["severity"], key=SEV_RANK.get)
+            # nói sai lại: Thuộc -> Đang học, mọi cấu trúc về lại đầu lịch và ôn ngay hôm nay
+            db.exec_("UPDATE grammar_patterns SET severity=?, streak=0, due=?, status=CASE WHEN status='known' THEN 'learning' ELSE status END"
+                     " WHERE id=?", (sev, today, pid))
+        db.exec_("INSERT INTO grammar_mistakes(pattern_id, turn_id, session_id, original, corrected, severity, prompt, topic, created)"
+                 " VALUES (?,?,?,?,?,?,?,?,?)", (pid, t["id"], t["session_id"], m["original"], m["corrected"], m["severity"],
+                                                 t["prompt"], topic, t["created"]))
+        touched.add(pid)
+    for pid in touched:
+        db.exec_("UPDATE grammar_patterns SET n_mistakes=(SELECT COUNT(*) FROM grammar_mistakes WHERE pattern_id=?),"
+                 " last_mistake=(SELECT MAX(created) FROM grammar_mistakes WHERE pattern_id=?) WHERE id=?", (pid, pid, pid))
+    db.exec_("DELETE FROM grammar_patterns WHERE n_mistakes=0 AND n_reviews=0")  # cấu trúc chỉ sinh ra từ lần chấm cũ đã bị thay
+    return len(mistakes)
+
+
+def srs_next(p: dict, passed: bool, today: dt.date) -> dict:
+    """Lịch ôn sau một lượt ôn: đạt thì giãn 1, 3, 7, 14, 30 ngày; sai thì về 1 ngày."""
+    if not passed:
+        return {"streak": 0, "status": "learning", "due": (today + dt.timedelta(days=1)).isoformat(), "last_pass_day": p["last_pass_day"]}
+    if p["last_pass_day"] == today.isoformat():  # đạt thêm lần nữa trong cùng ngày không tính
+        return {k: p[k] for k in ("streak", "status", "due", "last_pass_day")}
+    streak = p["streak"] + 1
+    return {"streak": streak, "status": "known" if streak >= KNOWN_AFTER else "learning",
+            "due": (today + dt.timedelta(days=INTERVALS[min(streak, len(INTERVALS)) - 1])).isoformat(), "last_pass_day": today.isoformat()}
+
+
+def review_result(t: dict, it: dict, structure_ok: bool, extra: dict) -> dict:
+    """Kết quả một lần ôn. Chỉ lần chấm đầu tiên của mỗi câu trong buổi mới đổi lịch ôn (nói lại cho đạt thì không tính)."""
+    passed = structure_ok and (t["pron"] or 0) >= REVIEW_PRON
+    res = {**extra, "kind": it["kind"], "structure_ok": structure_ok, "passed": passed}
+    first = not any((x["claude"] or {}).get("srs") for x in db.q(
+        "SELECT claude FROM turns WHERE session_id=? AND q_idx=? AND id<>? AND claude_status='done'", (t["session_id"], t["q_idx"], t["id"])))
+    p = db.one("SELECT * FROM grammar_patterns WHERE id=?", (it["pattern_id"],))
+    if first and p:
+        nx = srs_next(p, passed, dt.date.today())
+        db.exec_("UPDATE grammar_patterns SET streak=?, status=?, due=?, last_pass_day=?, n_reviews=n_reviews+1 WHERE id=?",
+                 (nx["streak"], nx["status"], nx["due"], nx["last_pass_day"], p["id"]))
+        res["srs"] = nx
+    return res
+
+
+async def grammar_list(_r):
+    ps = db.q("SELECT * FROM grammar_patterns ORDER BY last_mistake DESC")
+    by: dict[int, list] = defaultdict(list)
+    for m in db.q("SELECT m.*, t.wav IS NOT NULL AS has_wav FROM grammar_mistakes m LEFT JOIN turns t ON t.id=m.turn_id ORDER BY m.created DESC"):
+        by[m["pattern_id"]].append(m)
+    for p in ps:
+        p["mistakes"] = by[p["id"]]
+    return JSONResponse({"patterns": ps, "today": dt.date.today().isoformat()})
+
+
+def due_patterns(n: int) -> list[dict]:
+    """Cấu trúc đến hạn, ưu tiên lỗi nặng rồi mắc nhiều."""
+    ps = db.q("SELECT * FROM grammar_patterns WHERE due<=? ORDER BY n_mistakes DESC, due", (dt.date.today().isoformat(),))
+    return sorted(ps, key=lambda p: SEV_RANK.get(p["severity"], 1))[:n]
+
+
+@handle
+async def grammar_review(request: Request):
+    """Tạo buổi ôn: mỗi câu một cấu trúc, đổi kiểu bài theo số lần đã ôn (a nói lại câu đúng, b dịch nói, c tự đặt câu)."""
+    d = await body_json(request)
+    ids = [int(x) for x in d.get("pattern_ids") or [] if str(x).isdigit()][:30]
+    ps = [p for p in (db.one("SELECT * FROM grammar_patterns WHERE id=?", (i,)) for i in ids) if p] if ids \
+        else due_patterns(max(1, min(30, int(d.get("count") or 10))))
+    if not ps:
+        raise az.FriendlyError("Hôm nay không có cấu trúc nào đến hạn ôn.")
+    items = []
+    for p in ps:
+        kind = "abc"[p["n_reviews"] % 3]
+        m = db.one("SELECT original, corrected FROM grammar_mistakes WHERE pattern_id=? ORDER BY RANDOM() LIMIT 1", (p["id"],))
+        if kind == "a" and not m:
+            kind = "c"
+        items.append({"pattern_id": p["id"], "kind": kind, "pattern": p["pattern"], "category": p["category"],
+                      "text": m["original"] if kind == "a" else p["pattern"], "ref": m["corrected"] if kind == "a" else "",
+                      "task": f"Nói lại cho đúng câu sai: {m['original']}" if kind == "a" else f"Tự đặt một câu mới dùng cấu trúc {p['pattern']}"})
+    need = [i for i in items if i["kind"] == "b"]
+    if need:
+        try:
+            for it, v in zip(need, await cc.review_prompts([{"pattern": i["pattern"], "examples": db.one(
+                    "SELECT examples FROM grammar_patterns WHERE id=?", (i["pattern_id"],))["examples"]} for i in need])):
+                it.update(text=v["vi"], ref_en=v["en"], task=f"Dịch sang tiếng Anh câu: {v['vi']} (đáp án gợi ý: {v['en']})")
+        except cc.ClaudeError:  # Claude lỗi thì đổi sang tự đặt câu, buổi ôn vẫn chạy
+            for it in need:
+                it.update(kind="c", text=it["pattern"])
+    sid = db.exec_("INSERT INTO sessions(started, mode, topic, settings, items) VALUES (?,?,?,?,?)",
+                   (db.now(), "review", f"{len(items)} cấu trúc", db.js({"review": items}), db.js([i["text"] for i in items])))
+    return JSONResponse({"id": sid})
+
+
 @handle
 async def turn_retry(request: Request):
     tid = int(request.path_params["id"])
-    t = db.one("SELECT t.status, s.mode FROM turns t JOIN sessions s ON s.id=t.session_id WHERE t.id=?", (tid,))
-    if not t or t["status"] != "ok" or t["mode"] not in QA_MODES:
+    t = db.one("SELECT t.status, s.mode, s.settings, t.q_idx FROM turns t JOIN sessions s ON s.id=t.session_id WHERE t.id=?", (tid,))
+    if t and t["mode"] == "review" and t["settings"]["review"][t["q_idx"]]["kind"] == "a":
+        t = None  # bài nói lại câu đúng chỉ chấm bằng Azure
+    if not t or t["status"] != "ok" or t["mode"] not in (*QA_MODES, "review"):
         raise az.FriendlyError("Lượt này không cần Claude chấm.")
     db.exec_("UPDATE turns SET claude_status='pending', claude=NULL WHERE id=?", (tid,))
     spawn(claude_turn(tid))
@@ -270,10 +416,11 @@ def avg(xs) -> float | None:
 
 
 def final_turns(turns: list[dict]) -> list[dict]:
-    """Mỗi câu lấy lượt cuối cùng hợp lệ (nói lại thì lấy lần sau)."""
+    """Mỗi câu lấy lượt hợp lệ có điểm cao nhất (bằng điểm thì lấy lần sau); chưa có lượt hợp lệ thì lấy lượt cuối."""
     by: dict[int, dict] = {}
     for t in turns:
-        if t["status"] == "ok" or by.get(t["q_idx"], {}).get("status") != "ok":
+        cur = by.get(t["q_idx"])
+        if cur is None or cur["status"] != "ok" or (t["status"] == "ok" and (turn_score(t) or 0) >= (turn_score(cur) or 0)):
             by[t["q_idx"]] = t
     return [by[k] for k in sorted(by)]
 
@@ -310,9 +457,10 @@ def local_report(sess: dict, turns: list[dict]) -> dict:
     if qa:
         formula = "Điểm buổi = 50% Phát âm (điểm tổng Azure trung bình) + 50% Ngôn ngữ (trung bình ngữ pháp, từ vựng, nội dung của Claude)"
         if lang is None:
-            formula += ". Chưa có điểm Claude nên tạm chỉ tính phát âm."
+            formula += ". Chưa có điểm Claude nên tạm chỉ tính phát âm"
     else:
         formula = "Điểm buổi = điểm tổng phát âm Azure trung bình các câu"
+    formula += ". Mỗi câu lấy lần nói có điểm cao nhất"
     score = round(0.5 * a["pron"] + 0.5 * lang, 1) if lang is not None and a["pron"] is not None else a["pron"]
     scored = sorted((t for t in ok if turn_score(t) is not None), key=turn_score)
     brief = lambda t: {"q_idx": t["q_idx"], "prompt": t["prompt"], "score": turn_score(t)}
@@ -389,19 +537,195 @@ def ok_turns() -> list[dict]:
     return db.q("SELECT t.*, s.started FROM turns t JOIN sessions s ON s.id=t.session_id WHERE t.status='ok' ORDER BY t.id")
 
 
-@handle
-async def word_sentences(request: Request):
-    words = [str(w).strip()[:40] for w in (await body_json(request)).get("words", []) if str(w).strip()][:20]
-    if not words:
-        raise az.FriendlyError("Chưa có từ nào.")
+# ---------------------------------------------------------------- Sổ từ phát âm
+WB_ACC = 70  # nói sai = độ chính xác dưới 70 hoặc Azure báo Mispronunciation
+WB_PASS = 85  # luyện: từ đơn và từ trong câu đều từ 85 mới tính đạt
+WB_STREAK = 3  # đạt 3 lượt liên tiếp, ở ít nhất 2 ngày khác nhau -> Đã đúng
+WB_SKIP = {"the", "and", "uhm", "umm", "hmm", "erm", "huh", "yeah", "okay"}  # cộng mọi từ dưới 3 chữ cái (a, an, um, uh...)
+SENT_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+def norm_word(w: str | None) -> str:
+    return WORD_RE.sub("", (w or "").lower())
+
+
+def sentence_with(text: str, k: str) -> str:
+    """Câu (trong đoạn anh nói) có chứa từ k."""
+    return next((s.strip()[:300] for s in SENT_RE.split(text or "") if k in map(norm_word, s.split())), "")
+
+
+def is_name(text: str, k: str) -> bool:
+    """Từ chỉ xuất hiện viết hoa giữa câu là tên riêng (Azure viết hoa tên người, tên hãng): không ghi vào sổ."""
+    toks = re.findall(r"[\w']+|[.!?]", text or "")
+    hits = [i for i, x in enumerate(toks) if x.lower() == k]
+    return k != "i" and bool(hits) and all(toks[i][0].isupper() and i > 0 and toks[i - 1] not in ".!?" for i in hits)
+
+
+def record_word_errors(t: dict) -> int:
+    """Ghi các từ Azure chấm sai của một lượt nói vào Sổ từ. Từ đã có thì mất chuỗi đạt, Đã đúng mở lại Cần luyện. Trả số từ mới."""
+    text, new, seen = t["reference_text"] or t["recognized_text"] or "", 0, set()
+    for w in (t["azure"] or {}).get("words", []):
+        if w.get("accuracy") is None or w["error_type"] in ("Omission", "Insertion"):
+            continue
+        k = norm_word(w["word"])
+        if not (w["accuracy"] < WB_ACC or w["error_type"] == "Mispronunciation") or len(k) < 3 or k in WB_SKIP \
+                or k in seen or not k.isalpha() and "'" not in k or is_name(text, k):
+            continue
+        seen.add(k)
+        p = db.one("SELECT id, status FROM pron_words WHERE word=?", (k,))
+        if p and p["status"] == "ignored":
+            continue
+        if p:
+            db.exec_("UPDATE pron_words SET streak=0, streak_day=NULL, status='learning' WHERE id=?", (p["id"],))
+        else:
+            new += 1
+        pid = p["id"] if p else db.exec_("INSERT INTO pron_words(word, created) VALUES (?,?)", (k, t["created"]))
+        db.exec_("INSERT INTO pron_word_events(word_id, turn_id, session_id, kind, score, phonemes, text, created) VALUES (?,?,?,?,?,?,?,?)",
+                 (pid, t["id"], t["session_id"], "error", w["accuracy"], db.js(w.get("bad_phonemes") or []), sentence_with(text, k), t["created"]))
+    return new
+
+
+_lookup_running = False
+
+
+async def lookup_words() -> None:
+    """Hỏi Claude IPA, âm tiết, nghĩa, mẹo cho từ mới vào sổ, mỗi lần 15 từ, mỗi từ tối đa 3 lần thử."""
+    global _lookup_running
+    if _lookup_running:
+        return
+    _lookup_running = True
     try:
-        return JSONResponse({"items": await cc.word_sentences(words)})
-    except cc.ClaudeError as e:
-        raise az.FriendlyError(f"Claude chưa viết được câu: {e}") from None
+        while rows := db.q("SELECT id, word FROM pron_words WHERE ipa IS NULL AND status<>'ignored' AND info_tries<3 ORDER BY id LIMIT 15"):
+            db.exec_(f"UPDATE pron_words SET info_tries=info_tries+1 WHERE id IN ({','.join('?' * len(rows))})", [r["id"] for r in rows])
+            try:
+                info = await cc.word_info([r["word"] for r in rows])
+            except cc.ClaudeError:
+                continue
+            for r in rows:
+                i = info.get(r["word"])
+                if i and not i["valid"]:
+                    db.exec_("UPDATE pron_words SET status='ignored' WHERE id=?", (r["id"],))
+                elif i:
+                    db.exec_("UPDATE pron_words SET ipa=?, syllables=?, meaning_vi=?, tip_vi=?, sentence=? WHERE id=?",
+                             (i["ipa"], db.js(i["syllables"]), i["meaning_vi"], i["tip_vi"], i["sentence"], r["id"]))
+    finally:
+        _lookup_running = False
 
 
-async def weak_words_api(request: Request):
-    return JSONResponse(weak_words(ok_turns(), int(request.query_params.get("n") or 10)))
+def wb_next(p: dict, passed: bool, today: dt.date) -> dict:
+    """Luật "đúng thì thôi": đạt 3 lượt liên tiếp, ở ít nhất 2 ngày khác nhau thì Đã đúng; một lượt chưa đạt là về 0."""
+    if not passed:
+        return {"streak": 0, "streak_day": None, "status": "learning", "last_pass_day": p["last_pass_day"]}
+    d, streak = today.isoformat(), p["streak"] + 1
+    first = p["streak_day"] or d  # ngày bắt đầu chuỗi đạt hiện tại
+    return {"streak": streak, "streak_day": first, "status": "mastered" if streak >= WB_STREAK and first < d else "near", "last_pass_day": d}
+
+
+def wb_practice(t: dict, it: dict) -> dict:
+    """Chấm một lần luyện Sổ từ. Mỗi buổi tính một lượt cho mỗi từ: đọc từ đơn đến khi đạt (đọc lại bao nhiêu cũng được),
+    rồi lần ĐẦU đọc câu chứa từ quyết định lượt đó đạt hay không."""
+    w = next((x for x in t["azure"]["words"] if norm_word(x["word"]) == it["word"] and x["error_type"] != "Insertion"), {})
+    score = w.get("accuracy") or 0
+    db.exec_("INSERT INTO pron_word_events(word_id, turn_id, session_id, kind, score, phonemes, text, created) VALUES (?,?,?,?,?,?,?,?)",
+             (it["word_id"], t["id"], t["session_id"], it["kind"], score, db.js(w.get("bad_phonemes") or []), it["text"], t["created"]))
+    res = {"wb": it["kind"], "word": it["word"], "score": score, "passed": score >= WB_PASS, "phonemes": w.get("phonemes") or []}
+    if it["kind"] == "sent":
+        word_ok = db.one("SELECT 1 FROM pron_word_events WHERE session_id=? AND word_id=? AND kind='word' AND score>=?",
+                         (t["session_id"], it["word_id"], WB_PASS))
+        first = not any((x["claude"] or {}).get("srs") for x in db.q(
+            "SELECT claude FROM turns WHERE session_id=? AND q_idx=? AND id<>? AND claude_status='done'", (t["session_id"], t["q_idx"], t["id"])))
+        p = db.one("SELECT * FROM pron_words WHERE id=?", (it["word_id"],))
+        res["need_word"] = not word_ok
+        if word_ok and first and p:
+            nx = wb_next(p, res["passed"], dt.date.today())
+            db.exec_("UPDATE pron_words SET streak=?, streak_day=?, status=?, last_pass_day=? WHERE id=?",
+                     (nx["streak"], nx["streak_day"], nx["status"], nx["last_pass_day"], p["id"]))
+            res["srs"] = nx
+    return res
+
+
+def words_due(n: int = 999) -> list[dict]:
+    """Từ cần luyện hôm nay: chưa Đã đúng và hôm nay chưa đạt lượt nào, sai nhiều trước."""
+    return db.q("SELECT w.*, (SELECT COUNT(*) FROM pron_word_events e WHERE e.word_id=w.id AND e.kind='error') AS n_errors"
+                " FROM pron_words w WHERE status IN ('learning','near') AND (last_pass_day IS NULL OR last_pass_day<?)"
+                " ORDER BY n_errors DESC, w.id LIMIT ?", (dt.date.today().isoformat(), n))
+
+
+async def wordbook_list(_r):
+    db.exec_("UPDATE pron_words SET info_tries=2 WHERE ipa IS NULL AND info_tries>=3 AND status<>'ignored'")  # mỗi lần mở sổ thử lại 1 lần
+    if db.one("SELECT 1 FROM pron_words WHERE ipa IS NULL AND status<>'ignored'"):
+        spawn(lookup_words())
+    today = dt.date.today().isoformat()
+    ev: dict[int, list] = defaultdict(list)
+    for e in db.q("SELECT word_id, turn_id, kind, score, phonemes, text, created FROM pron_word_events ORDER BY id"):
+        ev[e["word_id"]].append(e)
+    ws = db.q("SELECT * FROM pron_words WHERE status<>'ignored'")
+    for w in ws:
+        es = ev[w["id"]]
+        errs, prac = [e for e in es if e["kind"] == "error"], [e for e in es if e["kind"] != "error"]
+        cnt = Counter((p["ipa"], bool(p.get("final"))) for e in es for p in e["phonemes"] or [])
+        w.update(n_errors=len(errs), last_error=errs[-1]["created"] if errs else None, n_practice=len(prac),
+                 best_recent=max((e["score"] for e in prac[-6:]), default=None),  # điểm cao nhất 6 lần luyện gần nhất
+                 phonemes=[{"ipa": i, "final": f, "count": c} for (i, f), c in cnt.most_common(6)],
+                 said=[{"text": e["text"], "turn_id": e["turn_id"], "score": e["score"], "created": e["created"]} for e in errs[::-1] if e["text"]][:5],
+                 due=w["status"] in ("learning", "near") and (w["last_pass_day"] or "") < today)
+    return JSONResponse({"words": ws, "today": today})
+
+
+@handle
+async def wordbook_practice(request: Request):
+    """Tạo buổi luyện Sổ từ: mỗi từ 2 bước, đọc từ đơn rồi đọc trong một câu ngắn.
+    Câu Claude viết trước (câu anh từng nói là chữ Azure chép lại, hay méo khi từ đó bị đọc sai), chưa có thì lấy câu anh từng nói."""
+    d = await body_json(request)
+    ids = [int(x) for x in d.get("word_ids") or [] if str(x).isdigit()][:30]
+    ws = [w for w in (db.one("SELECT * FROM pron_words WHERE id=?", (i,)) for i in ids) if w] if ids \
+        else words_due(max(1, min(30, int(d.get("count") or 10))))
+    if not ws:
+        raise az.FriendlyError("Hôm nay không còn từ nào cần luyện.")
+    steps, info = [], {}
+    for w in ws:
+        said = [e["text"] for e in db.q("SELECT text FROM pron_word_events WHERE word_id=? AND kind='error' AND text<>'' ORDER BY id DESC", (w["id"],))]
+        sent = w["sentence"] or next((s for s in said if 4 <= len(s.split()) <= 15), None) or f"Can you say {w['word']} for me?"
+        base = {"word_id": w["id"], "word": w["word"]}
+        steps += [{**base, "kind": "word", "text": w["word"]}, {**base, "kind": "sent", "text": sent}]
+        bad = Counter(p["ipa"] for e in db.q("SELECT phonemes FROM pron_word_events WHERE word_id=?", (w["id"],)) for p in e["phonemes"] or [])
+        info[w["id"]] = {k: w[k] for k in ("ipa", "syllables", "meaning_vi", "tip_vi", "status", "streak")} | {"bad": [i for i, _ in bad.most_common(4)]}
+    sid = db.exec_("INSERT INTO sessions(started, mode, topic, settings, items) VALUES (?,?,?,?,?)",
+                   (db.now(), "words", ", ".join(w["word"] for w in ws)[:200], db.js({"wb": steps, "info": info}), db.js([s["text"] for s in steps])))
+    return JSONResponse({"id": sid})
+
+
+def streak_of(days) -> int:
+    """Số ngày luyện liên tiếp tính tới hôm nay (hoặc hôm qua nếu hôm nay chưa luyện)."""
+    days, today, n = set(days), dt.date.today(), 0
+    day = today if today in days else today - dt.timedelta(days=1)
+    while day in days:
+        n, day = n + 1, day - dt.timedelta(days=1)
+    return n
+
+
+async def home(_r):
+    turns = ok_turns()
+    today = dt.date.today().isoformat()
+    secs = 0.0
+    for t in db.q("SELECT wav FROM turns WHERE created LIKE ? AND wav IS NOT NULL", (today + "%",)):
+        try:
+            secs += az.wav_seconds(ROOT / t["wav"])
+        except (OSError, EOFError, wave.Error):  # file ghi âm đã bị xoá tay thì bỏ qua
+            pass
+    last = db.one("SELECT s.id, s.mode, s.topic, s.started, s.items, s.finished, COUNT(t.id) AS n_turns FROM sessions s"
+                  " JOIN turns t ON t.session_id=s.id GROUP BY s.id ORDER BY s.started DESC LIMIT 1")
+    if last:
+        last["n_items"] = len(last.pop("items") or [])
+    return JSONResponse({
+        "streak": streak_of(dt.date.fromisoformat(t["started"][:10]) for t in turns),
+        "minutes_today": round(secs / 60, 1),
+        "turns_today": sum(1 for t in turns if t["created"].startswith(today)),
+        "weak_words": weak_words(turns, 8),
+        "grammar_due": db.one("SELECT COUNT(*) AS n FROM grammar_patterns WHERE due<=?", (today,))["n"],
+        "words_due": [{"id": w["id"], "word": w["word"], "n_errors": w["n_errors"]} for w in words_due()],
+        "last": last,
+    })
 
 
 async def progress(_r):
@@ -424,10 +748,7 @@ async def progress(_r):
                 for p in phoneme_errors(turns, 15)]
 
     days = sorted({dt.date.fromisoformat(t["started"][:10]) for t in turns})
-    today, streak = dt.date.today(), 0
-    day = today if today in days else today - dt.timedelta(days=1)
-    while day in days:
-        streak, day = streak + 1, day - dt.timedelta(days=1)
+    today, streak = dt.date.today(), streak_of(days)
     weeks = []
     for i in range(7, -1, -1):
         start = today - dt.timedelta(days=today.weekday() + 7 * i)
@@ -445,6 +766,10 @@ async def recording(request: Request):
     return FileResponse(path, media_type="audio/wav")
 
 
+if not db.one("SELECT 1 FROM pron_word_events LIMIT 1"):  # lần đầu có Sổ từ: ghi luôn các từ sai trong lịch sử cũ
+    for _t in db.q("SELECT * FROM turns WHERE azure IS NOT NULL ORDER BY id"):
+        record_word_errors(_t)
+
 routes = [
     Route("/", index),
     Route("/api/voices", voices),
@@ -456,8 +781,9 @@ routes = [
     Route("/api/sessions", session_create, methods=["POST"]),
     Route("/api/sessions", sessions_list, methods=["GET"]),
     Route("/api/progress", progress),
-    Route("/api/weak-words", weak_words_api),
-    Route("/api/word-sentences", word_sentences, methods=["POST"]),
+    Route("/api/home", home),
+    Route("/api/wordbook", wordbook_list),
+    Route("/api/wordbook/practice", wordbook_practice, methods=["POST"]),
     Route("/api/sessions/{id:int}", session_get),
     Route("/api/sessions/{id:int}/finish", session_finish, methods=["POST"]),
     Route("/api/turns/{id:int}", turn_get),
@@ -466,6 +792,9 @@ routes = [
     Route("/api/questions", gen_questions, methods=["POST"]),
     Route("/api/followup", followup, methods=["POST"]),
     Route("/api/recording/{id:int}", recording),
+    Route("/api/grammar", grammar_list),
+    Route("/api/grammar/review", grammar_review, methods=["POST"]),
+    Route("/static/{name}", static),
 ]
 app = Starlette(routes=routes)
 

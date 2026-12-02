@@ -83,6 +83,7 @@ def _run_assessment(wav_path: Path, reference_text: str, use_prosody: bool):
         enable_miscue=scripted,
     )
     pa.phoneme_alphabet = "IPA"
+    pa.nbest_phoneme_count = 5  # để biết âm anh đọc ra giống âm nào ("bạn đọc giống /s/, cần đọc /θ/")
     prosody_on = False
     if use_prosody:
         try:
@@ -131,11 +132,18 @@ def _summarize(segments: list[dict], reference_text: str, prosody_on: bool) -> d
         seg_scores.append((spa, dur))
         for w in nb_words:
             wpa = w.get("PronunciationAssessment", {})
-            bad = []
+            bad, phs = [], []
             for p in w.get("Phonemes", []) or []:
-                sc = (p.get("PronunciationAssessment") or {}).get("AccuracyScore")
+                ppa = p.get("PronunciationAssessment") or {}
+                sc, nb = ppa.get("AccuracyScore"), ppa.get("NBestPhonemes") or []
+                ph = {"ipa": p.get("Phoneme"), "score": sc}
+                if nb and nb[0].get("Phoneme") and nb[0]["Phoneme"] != ph["ipa"]:
+                    ph["heard"] = nb[0]["Phoneme"]
+                phs.append(ph)
                 if sc is not None and sc < 60:
-                    bad.append({"ipa": p.get("Phoneme"), "score": sc})
+                    bad.append({"ipa": ph["ipa"], "score": sc, "final": False})
+            if bad and phs[-1]["score"] is not None and phs[-1]["score"] < 60:
+                bad[-1]["final"] = True  # âm cuối của từ (lỗi hay gặp của người Việt: bỏ /s/, /t/, /d/ cuối)
             pros = (wpa.get("Feedback") or {}).get("Prosody") or {}
             brk, inton = pros.get("Break") or {}, pros.get("Intonation") or {}
             flags = [e for e in (brk.get("ErrorTypes") or []) + (inton.get("ErrorTypes") or []) if e and e != "None"]
@@ -147,6 +155,7 @@ def _summarize(segments: list[dict], reference_text: str, prosody_on: bool) -> d
                     "accuracy": wpa.get("AccuracyScore"),
                     "error_type": wpa.get("ErrorType", "None"),
                     "bad_phonemes": bad,
+                    "phonemes": phs,  # mọi âm của từ kèm điểm, "heard" = âm Azure nghe ra nếu khác
                     "prosody": flags,  # UnexpectedBreak / MissingBreak / Monotone
                     "pause": round(brk.get("BreakLength", 0) / 1e7, 2),  # giây im trước từ này
                 }
@@ -233,13 +242,16 @@ def assess(wav_path: Path, reference_text: str = "", on_billed=None) -> dict:
     return result
 
 
-def synthesize_mp3(text: str, voice: str, rate: str) -> bytes:
+def synthesize_mp3(text: str, voice: str, rate: str, ipa: str = "") -> bytes:
+    """ipa: đọc theo phiên âm IPA (dùng để nghe từng âm tiết của một từ)."""
     cfg = _speech_config()
     cfg.set_speech_synthesis_output_format(speechsdk.SpeechSynthesisOutputFormat.Audio24Khz48KBitRateMonoMp3)
     synth = speechsdk.SpeechSynthesizer(speech_config=cfg, audio_config=None)
+    q = {chr(39): "&apos;"}
+    body = f"<phoneme alphabet='ipa' ph='{escape(ipa, q)}'>{escape(text)}</phoneme>" if ipa else escape(text)
     ssml = (
         "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>"
-        f"<voice name='{escape(voice, {chr(39): '&apos;'})}'><prosody rate='{rate}'>{escape(text)}</prosody></voice></speak>"
+        f"<voice name='{escape(voice, q)}'><prosody rate='{rate}'>{body}</prosody></voice></speak>"
     )
     res = synth.speak_ssml_async(ssml).get()
     if res.reason == speechsdk.ResultReason.Canceled:
