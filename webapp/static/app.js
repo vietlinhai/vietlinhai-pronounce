@@ -1080,52 +1080,219 @@ async function renderHistory() {
   $$("#histList tr[data-href]").forEach(tr => tr.onclick = () => { location.hash = tr.dataset.href; });
 }
 
-// ============================================================ tiến độ (biểu đồ SVG tự vẽ)
-function lineChart(series, keys) {
-  const W = 900, H = 260, L = 36, R = 12, T = 12, B = 28, n = series.length;
-  const x = i => L + (n < 2 ? (W - L - R) / 2 : i * (W - L - R) / (n - 1)), y = v => T + (100 - v) * (H - T - B) / 100;
-  let g = "";
-  for (let v = 0; v <= 100; v += 20) g += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="#eef2f7"/><text x="${L - 6}" y="${y(v) + 4}" font-size="11" text-anchor="end" fill="#6b7a90">${v}</text>`;
-  const step = Math.max(1, Math.ceil(n / 8));
-  series.forEach((p, i) => { if (i % step === 0) g += `<text x="${x(i)}" y="${H - 8}" font-size="11" text-anchor="middle" fill="#6b7a90">${new Date(p.date).toLocaleDateString("vi-VN", { day: "2-digit", month: "2-digit" })}</text>`; });
-  for (const [k, label, color] of keys) {
-    const pts = series.map((p, i) => p[k] == null ? null : [x(i), y(p[k]), p]).filter(Boolean);
-    g += `<polyline fill="none" stroke="${color}" stroke-width="2.5" stroke-linejoin="round" points="${pts.map(p => p[0] + "," + p[1]).join(" ")}"/>`;
-    g += pts.map(([px, py, p]) => `<circle cx="${px}" cy="${py}" r="4" fill="#fff" stroke="${color}" stroke-width="2.5"><title>${label} ${fmt(p[k])} · ${dtFmt(p.date)}</title></circle>`).join("");
+// ============================================================ tiến độ: ngày / tuần / tháng (biểu đồ SVG tự vẽ, màu lấy từ biến CSS)
+const PG = { mode: "day", date: "" };  // giữ nguyên khi quay lại màn
+const iso = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const parseIso = s => { const [y, m, d] = s.split("-").map(Number); return new Date(y, m - 1, d); };
+const addDays = (s, n) => { const d = parseIso(s); d.setDate(d.getDate() + n); return iso(d); };
+const addMonths = (s, n) => { const d = parseIso(s); return iso(new Date(d.getFullYear(), d.getMonth() + n, 1)); };
+const mondayOf = s => addDays(s, -((parseIso(s).getDay() + 6) % 7));
+const dm = s => s.slice(8, 10) + "/" + s.slice(5, 7);
+const WD = ["T2", "T3", "T4", "T5", "T6", "T7", "CN"];
+const wdOf = s => WD[(parseIso(s).getDay() + 6) % 7];
+const heatLevel = m => !m ? 0 : m < 5 ? 1 : m < 15 ? 2 : m < 30 ? 3 : 4;  // phút luyện trong ngày
+function pgRange() {  // [đầu, hết) của kỳ đang xem
+  const d = PG.date;
+  if (PG.mode === "week") { const a = mondayOf(d); return [a, addDays(a, 7)]; }
+  if (PG.mode === "month") { const a = d.slice(0, 8) + "01"; return [a, addMonths(a, 1)]; }
+  return [d, addDays(d, 1)];
+}
+
+// Lịch luyện tập 53 tuần, mỗi cột một tuần (T2 trên cùng), màu đậm theo số phút.
+function heatmap(days, today, [a, b]) {
+  const C = 13, G = 3, L = 26, T = 18, start = addDays(mondayOf(today), -52 * 7);
+  let g = "", lastMonth = "";
+  for (const r of [0, 2, 4]) g += `<text x="${L - 6}" y="${T + r * (C + G) + 10}" text-anchor="end">${WD[r]}</text>`;
+  for (let w = 0; w < 53; w++) for (let r = 0; r < 7; r++) {
+    const d = addDays(start, w * 7 + r);
+    if (d > today) continue;
+    const x = L + w * (C + G), y = T + r * (C + G), v = days[d];
+    if (r === 0 && d.slice(5, 7) !== lastMonth && w < 51) { lastMonth = d.slice(5, 7); g += `<text x="${x}" y="${T - 6}">Th${+lastMonth}</text>`; }
+    g += `<rect x="${x}" y="${y}" width="${C}" height="${C}" rx="3" class="hm hm-${heatLevel(v?.minutes)}${d >= a && d < b ? " sel" : ""}" data-pg-day="${d}">`
+      + `<title>${dayFmt(d)}: ${v ? `${v.minutes} phút, ${v.sessions} buổi, ${v.sentences} câu` : "không luyện"}</title></rect>`;
   }
-  return `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Biểu đồ điểm theo thời gian">${g}</svg>
-    <div class="chart-legend">${keys.map(([, label, c]) => `<span style="color:${c}">● ${label}</span>`).join("")}</div>`;
+  const W = L + 53 * (C + G), H = T + 7 * (C + G);
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Lịch luyện tập 12 tháng, màu đậm theo số phút luyện">${g}</svg>
+    <div class="legend" style="justify-content:flex-end">Ít ${[0, 1, 2, 3, 4].map(i => `<svg width="12" height="12" class="chart"><rect width="12" height="12" rx="3" class="hm hm-${i}"/></svg>`).join("")} Nhiều
+      <span class="mute">· 0, dưới 5, dưới 15, dưới 30, từ 30 phút</span></div>`;
 }
-function barChart(rows) {
-  const W = 900, H = 160, B = 26, max = Math.max(1, ...rows.map(r => r.sessions)), bw = (W - 20) / rows.length;
-  return `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Số buổi luyện theo tuần">${rows.map((r, i) => {
-    const h = (H - B - 18) * r.sessions / max, x = 10 + i * bw;
-    return `<rect x="${x + 14}" y="${H - B - h}" width="${bw - 28}" height="${h}" rx="6" fill="#0e7c99"><title>${r.sessions} buổi</title></rect>
-      <text x="${x + bw / 2}" y="${H - B - h - 4}" font-size="12" text-anchor="middle" fill="#0b1f3a">${r.sessions}</text>
-      <text x="${x + bw / 2}" y="${H - 8}" font-size="11" text-anchor="middle" fill="#6b7a90">${new Date(r.week).toLocaleDateString("vi-VN", { day: "2-digit", month: "2-digit" })}</text>`;
-  }).join("")}</svg>`;
+
+// Cột = số phút (trục trái), đường = điểm TB phát âm Azure và ngôn ngữ Claude (trục phải 0-100). Bấm cột để mở kỳ đó.
+function comboChart(pts, label, openMode = "day") {
+  const W = 900, H = 250, L = 40, R = 36, T = 14, B = 28, n = pts.length, bw = (W - L - R) / n;
+  const top = Math.max(10, Math.ceil(Math.max(...pts.map(p => p.minutes)) / 10) * 10);
+  const xc = i => L + bw * (i + .5), ym = v => T + (1 - v / top) * (H - T - B), ys = v => T + (100 - v) * (H - T - B) / 100;
+  let g = "";
+  for (let v = 0; v <= 100; v += 25) g += `<line x1="${L}" x2="${W - R}" y1="${ys(v)}" y2="${ys(v)}" class="grid"/><text x="${W - R + 6}" y="${ys(v) + 4}">${v}</text>`;
+  for (const v of [0, top / 2, top]) g += `<text x="${L - 6}" y="${ym(v) + 4}" text-anchor="end">${v}′</text>`;
+  const step = Math.ceil(n / 16);
+  pts.forEach((p, i) => {
+    const h = ym(0) - ym(p.minutes), w = Math.min(44, bw * .62);
+    g += `<rect x="${xc(i) - w / 2}" y="${ym(p.minutes)}" width="${w}" height="${Math.max(h, 0)}" rx="4" class="bar-m" data-pg-day="${p.date}" data-pg-mode="${openMode}">`
+      + `<title>${label(p, true)}: ${p.minutes} phút, ${p.sessions} buổi · phát âm ${fmt(p.pron)} · ngôn ngữ ${fmt(p.lang)}</title></rect>`;
+    if (i % step === 0) g += `<text x="${xc(i)}" y="${H - 8}" text-anchor="middle">${label(p)}</text>`;
+  });
+  for (const k of ["pron", "lang"]) {
+    const xy = pts.map((p, i) => p[k] == null ? null : [xc(i), ys(p[k]), p]).filter(Boolean);
+    if (xy.length > 1) g += `<polyline class="ln ln-${k}" points="${xy.map(p => p[0] + "," + p[1]).join(" ")}"/>`;
+    g += xy.map(([x, y, p]) => `<circle cx="${x}" cy="${y}" r="4" class="pt ln-${k}"><title>${k === "pron" ? "Phát âm" : "Ngôn ngữ"} ${fmt(p[k])} · ${label(p, true)}</title></circle>`).join("");
+  }
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Số phút luyện và điểm trung bình">${g}</svg>
+    <div class="legend"><span><i class="sw-m"></i>Số phút (trục trái)</span><span><i class="sw-pron"></i>Phát âm Azure</span><span><i class="sw-lang"></i>Ngôn ngữ Claude</span><span>trục phải: điểm 0–100</span></div>`;
 }
+
+const pgTile = (label, v, sub = "", c = "") => `<div class="card pg-tile"><span>${label}</span><b class="${c}">${v}</b>${sub}</div>`;
+function delta(cur, prev, unit, than) {  // chip tăng/giảm so với kỳ trước, cao hơn là tốt
+  if (cur == null || prev == null) return `<small class="mute">${than}: ${prev == null ? "chưa có" : fmt(prev)}</small>`;
+  const d = Math.round((cur - prev) * 10) / 10;
+  return `<small class="chip ${d > 0 ? "ok" : d < 0 ? "bad" : ""}">${d > 0 ? "↑ +" : d < 0 ? "↓ " : "= "}${d}${unit} so với ${than}</small>`;
+}
+const sessScore = s => s.score == null ? `<span class="mute">chưa tổng kết</span>` : `<b class="c-${cls(s.score)}">${fmt(s.score)}</b>`;
+
+function dayDetail(d) {
+  const s = d.stats;
+  const tiles = `<div class="pg-tiles">${pgTile("Phút luyện", s.minutes)}${pgTile("Số buổi", s.sessions)}${pgTile("Câu đã nói", s.sentences, `<small class="mute">${s.turns} lượt nói</small>`)}
+    ${pgTile("Phát âm (Azure)", fmt(s.pron), "", "c-" + cls(s.pron))}${pgTile("Ngôn ngữ (Claude)", fmt(s.lang), "", "c-" + cls(s.lang))}</div>`;
+  if (!s.turns) return tiles + `<div class="card">${empty("clock", "Ngày này anh chưa luyện", "Bấm một ô màu trên lịch để xem ngày có luyện.")}</div>`;
+  const sess = `<div class="card"><div class="card-title">${ico("list")}<h3>Các buổi trong ngày</h3><span class="mute small">Bấm một buổi để xem lại từng câu</span></div>
+    <table><tr><th>Giờ</th><th>Chế độ</th><th>Chủ đề</th><th>Lượt nói</th><th>Phát âm TB</th><th>Điểm buổi</th></tr>
+    ${d.sessions.map(x => `<tr class="click" data-sess="${x.id}"><td>${x.started.slice(11, 16)}</td><td><span class="chip">${esc(MODES[x.mode]?.name || x.mode)}</span></td>
+      <td>${esc(x.topic)}</td><td>${x.n_turns}</td><td class="c-${cls(x.pron)}">${fmt(x.pron)}</td><td>${sessScore(x)}</td></tr>
+      <tr class="hidden" id="pgS${x.id}"><td colspan="6" class="pg-turns"></td></tr>`).join("")}</table></div>`;
+  const pat = (id, name) => `<a href="#/cau-truc/so/${id}">${mono(name)}</a>`;
+  const grammar = `<div class="card"><div class="card-title">${ico("blocks")}<h3>Cấu trúc câu</h3></div>
+    <h4 class="pg-h">Lỗi mới ghi trong ngày (${d.mistakes.length})</h4>
+    ${d.mistakes.length ? `<ul class="tight">${d.mistakes.map(m => `<li><s class="c-bad">${esc(m.original)}</s> → <b>${esc(m.corrected)}</b><br>
+      <span class="small">${pat(m.pattern_id, m.pattern)} ${m.is_new ? `<span class="chip cyan">cấu trúc mới</span>` : `<span class="chip">mắc lại</span>`}</span></li>`).join("")}</ul>`
+      : `<p class="mute small">Không có lỗi cấu trúc mới.</p>`}
+    <h4 class="pg-h">Cấu trúc đã ôn (${d.reviews.length})</h4>
+    ${d.reviews.length ? `<ul class="tight">${d.reviews.map(e => `<li>${pat(e.id, e.name)} <span class="chip ${e.passed ? "ok" : "bad"}">${e.passed ? "Đạt" : "Chưa đạt"}</span>
+      ${e.became ? `<span class="chip ok">Thuộc</span>` : ""}</li>`).join("")}</ul>` : `<p class="mute small">Không ôn cấu trúc nào.</p>`}</div>`;
+  const wchip = (w, extra = "") => `<button class="chip ${extra}" data-tts="${esc(w)}" title="Bấm để nghe">${esc(w)}</button>`;
+  const words = `<div class="card"><div class="card-title">${ico("target")}<h3>Từ phát âm</h3><a class="btn btn-sm" href="#/phat-am/so-tu">Mở sổ</a></div>
+    <h4 class="pg-h">Từ sai mới vào sổ (${d.new_words.length})</h4>
+    ${d.new_words.length ? `<div class="row">${d.new_words.map(w => wchip(w.word)).join("")}</div>` : `<p class="mute small">Không có từ sai mới.</p>`}
+    <h4 class="pg-h">Từ đã luyện đạt (${d.words_passed.length})</h4>
+    ${d.words_passed.length ? `<div class="row">${d.words_passed.map(e => wchip(e.name, e.status === "mastered" ? "ok" : "")).join("")}</div>
+      <p class="small mute" style="margin:0">Xanh: đã lên Đã đúng.</p>` : `<p class="mute small">Chưa luyện đạt từ nào.</p>`}</div>`;
+  return tiles + sess + `<div class="grid-2">${grammar}${words}</div>`;
+}
+
+async function toggleSession(id) {
+  const tr = $("#pgS" + id), cell = $("td", tr);
+  tr.classList.toggle("hidden");
+  if (tr.classList.contains("hidden") || cell.dataset.loaded) return;
+  cell.innerHTML = '<div class="skel w-80"></div>';
+  try {
+    const s = await api("/api/sessions/" + id);
+    cell.dataset.loaded = "1";
+    cell.innerHTML = s.turns.map(t => { const l = langScore(t);
+      return `<div class="pg-turn"><div class="row" style="margin:0 0 4px"><b>Câu ${t.q_idx + 1}</b><span class="mute small">${t.created.slice(11, 16)}</span><span class="spacer"></span>
+        <span class="chip ${cls(t.pron)}">Phát âm ${fmt(t.pron)}</span>${l != null ? `<span class="chip ${cls(l)}">Ngôn ngữ ${fmt(l)}</span>` : ""}
+        ${t.status === "too_short" ? `<span class="chip mid">quá ngắn</span>` : ""}
+        ${t.wav ? `<button class="btn btn-sm" data-rec="${t.id}" title="Nghe lại giọng anh">${ico("play", 14)} Nghe lại</button>` : ""}</div>
+        <p class="small mute" style="margin:0">${esc(t.prompt || t.reference_text || "")}</p><p style="margin:2px 0 0">${esc(t.recognized_text || "")}</p></div>`; }).join("")
+      + `<a class="btn btn-sm" href="#/${MODES[s.mode]?.base}/buoi/${s.id}/tong-ket" style="margin-top:8px">Mở tổng kết buổi</a>`;
+  } catch (e) { cell.innerHTML = `<div class="alert error">${esc(e.message)}</div>`; }
+}
+
+function rangeDetail(r) {
+  const c = r.cur, p = r.prev, week = r.kind === "week", than = week ? "tuần trước" : "tháng trước";
+  const tiles = `<div class="pg-tiles">${pgTile("Phút luyện", c.minutes, delta(c.minutes, p.minutes, " phút", than))}
+    ${pgTile("Phát âm (Azure)", fmt(c.pron), delta(c.pron, p.pron, " điểm", than), "c-" + cls(c.pron))}
+    ${pgTile("Ngôn ngữ (Claude)", fmt(c.lang), delta(c.lang, p.lang, " điểm", than), "c-" + cls(c.lang))}
+    ${pgTile("Cấu trúc thuộc thêm", c.known_new, `<small class="mute">${than}: ${p.known_new}</small>`)}
+    ${pgTile("Từ đã đúng thêm", c.mastered_new, `<small class="mute">${than}: ${p.mastered_new}</small>`)}</div>
+    <p class="small mute" style="margin:-4px 0 16px">${c.sessions} buổi · ${c.sentences} câu · ${c.turns} lượt nói (${than}: ${p.sessions} buổi, ${p.minutes} phút).</p>`;
+  const chart = `<div class="card"><div class="card-title">${ico("chart")}<h3>${week ? "Từng ngày trong tuần" : "Từng ngày trong tháng"}</h3><span class="mute small">Bấm cột để xem chi tiết ngày</span></div>
+    ${comboChart(r.days, (x, long) => long ? `${wdOf(x.date)} ${dayFmt(x.date)}` : week ? `${wdOf(x.date)} ${dm(x.date)}` : String(+x.date.slice(8)))}</div>`;
+  const top = `<div class="grid-2"><div class="card"><div class="card-title">${ico("blocks")}<h3>Top 5 lỗi cấu trúc</h3></div>
+      ${r.top_grammar.length ? `<table><tr><th>Cấu trúc</th><th>Nhóm</th><th>Lần mắc</th></tr>${r.top_grammar.map(g => `<tr class="click" data-href="#/cau-truc/so/${g.id}">
+        <td>${mono(g.pattern)}</td><td class="small">${esc(g.category)}</td><td><b>${g.n}</b></td></tr>`).join("")}</table>` : `<p class="mute small">Không mắc lỗi cấu trúc nào.</p>`}</div>
+    <div class="card"><div class="card-title">${ico("target")}<h3>Top 5 từ sai</h3></div>
+      ${r.top_words.length ? `<table><tr><th>Từ</th><th>IPA</th><th>Lần sai</th><th>Điểm TB</th></tr>${r.top_words.map(w => `<tr><td><button class="chip" data-tts="${esc(w.word)}" title="Bấm để nghe">${esc(w.word)}</button></td>
+        <td class="mute">${esc(w.ipa || "")}</td><td><b>${w.n}</b></td><td class="c-${cls(w.score)}">${fmt(w.score)}</td></tr>`).join("")}</table>` : `<p class="mute small">Không đọc sai từ nào.</p>`}</div></div>`;
+  const note = !week ? "" : `<div class="card"><div class="card-title">${ico("sparkle")}<h3>Nhận xét tuần (Claude)</h3>
+      ${r.note ? `<button class="btn btn-sm" id="pgNote">Viết lại</button>` : `<button class="btn btn-sm btn-primary" id="pgNote" ${c.turns ? "" : "disabled"}>Nhận xét tuần</button>`}</div>
+    ${r.note ? `<p style="margin:0">${esc(r.note.text)}</p><p class="small mute" style="margin:8px 0 0">Viết lúc ${dtFmt(r.note.created)}. Đã lưu, mở lại không gọi Claude nữa.</p>`
+      : `<p class="mute small" style="margin:0">${c.turns ? "Bấm để Claude đọc số liệu tuần này và viết vài câu nhận xét (khoảng 20 giây)." : "Tuần này chưa có lượt nói nào."}</p>`}</div>`;
+  return tiles + note + chart + top;
+}
+
+let pgToken = 0;
+async function drawPeriod() {
+  const [a, b] = pgRange(), today = $("#pgRoot").dataset.today, token = ++pgToken;
+  $$("#pgSeg button").forEach(x => x.classList.toggle("on", x.dataset.mode === PG.mode));
+  $("#pgLabel").textContent = PG.mode === "day" ? `${wdOf(a) === "CN" ? "Chủ nhật" : "Thứ " + (+wdOf(a).slice(1))}, ${dayFmt(a)}`
+    : PG.mode === "week" ? `Tuần ${dm(a)} – ${dayFmt(addDays(b, -1))}` : `Tháng ${+a.slice(5, 7)}/${a.slice(0, 4)}`;
+  $("#pgDate").value = PG.date;
+  $("#pgNext").disabled = b > today;
+  $("#pgHeat").innerHTML = heatmap(PG_DATA.days, today, [a, b]);
+  $("#pgDetail").innerHTML = skeleton(2);
+  try {
+    const d = PG.mode === "day" ? await api("/api/progress/day?date=" + a) : await api(`/api/progress/range?kind=${PG.mode}&date=${a}`);
+    if (token !== pgToken || !$("#pgDetail")) return;  // anh đã chọn kỳ khác hoặc rời màn
+    $("#pgDetail").innerHTML = PG.mode === "day" ? dayDetail(d) : rangeDetail(d);
+    if ($("#pgNote")) $("#pgNote").onclick = async () => {
+      const btn = $("#pgNote");
+      btn.disabled = true; btn.innerHTML = `<span class="spin"></span> Claude đang viết...`;
+      try { await api("/api/progress/week-note", { method: "POST", json: { date: a } }); } catch (e) { toast(e.message, "error"); }
+      if (token === pgToken) drawPeriod();
+    };
+  } catch (e) { if (token === pgToken) $("#pgDetail").innerHTML = `<div class="alert error">${esc(e.message)}</div>`; }
+}
+
+let PG_DATA = null;
 async function renderProgress() {
   view().innerHTML = `<div class="page">${pageHead("Tiến độ")}${skeleton(2)}${skeleton(3)}</div>`;
   const p = await api("/api/progress");
   if (curPath() !== "tien-do") return;
-  if (!p.series.length) { view().innerHTML = `<div class="page">${pageHead("Tiến độ")}<div class="card">${empty("chart", "Chưa có dữ liệu", "Luyện vài buổi rồi quay lại đây để xem điểm lên xuống thế nào.")}</div></div>`; return; }
+  if (!Object.keys(p.days).length) { view().innerHTML = `<div class="page">${pageHead("Tiến độ")}<div class="card">${empty("chart", "Chưa có dữ liệu", "Luyện vài buổi rồi quay lại đây để xem điểm lên xuống thế nào.")}</div></div>`; return; }
+  PG_DATA = p;
+  PG.date ||= p.today;
   const trend = x => x.old_rate == null ? "–" : x.new_rate < x.old_rate ? `<span class="chip ok">↓ giảm ${x.old_rate} → ${x.new_rate}</span>`
     : x.new_rate > x.old_rate ? `<span class="chip bad">↑ tăng ${x.old_rate} → ${x.new_rate}</span>` : `<span class="chip">= ${x.new_rate}</span>`;
-  const stat = (icon, v, label) => `<div class="card stat"><div class="tile-ico">${ico(icon, 22)}</div><div><b>${v}</b><span>${label}</span></div></div>`;
-  view().innerHTML = `<div class="page">${pageHead("Tiến độ")}
-    <div class="grid-3">${stat("flame", p.streak + " ngày", "Chuỗi ngày liên tiếp")}${stat("list", p.sessions, "Buổi đã luyện")}${stat("clock", p.days, "Ngày có luyện")}</div>
-    <div class="card"><div class="card-title"><h3>Điểm trung bình mỗi buổi</h3></div>
-      ${lineChart(p.series, [["pron", "Điểm tổng", "#0b1f3a"], ["fluency", "Trôi chảy", "#06b6d4"], ["accuracy", "Chính xác", "#d4a106"]])}</div>
-    <div class="card"><div class="card-title"><h3>Số buổi luyện theo tuần</h3><span class="mute small">8 tuần gần nhất</span></div>${barChart(p.weeks)}</div>
+  view().innerHTML = `<div class="page" id="pgRoot" data-today="${p.today}">${pageHead("Tiến độ", "Chọn ngày, tuần hoặc tháng để xem chi tiết. Bấm một ô trên lịch để mở ngày đó.")}
+    <div class="card tight pg-bar">
+      <div class="seg" id="pgSeg" role="group" aria-label="Xem theo">${[["day", "Ngày"], ["week", "Tuần"], ["month", "Tháng"]].map(([k, n]) => `<button data-mode="${k}">${n}</button>`).join("")}</div>
+      <button class="btn icon-btn" id="pgPrev" title="Kỳ trước" aria-label="Kỳ trước">${ico("left", 18)}</button>
+      <b id="pgLabel" class="pg-label" aria-live="polite"></b>
+      <button class="btn icon-btn" id="pgNext" title="Kỳ sau" aria-label="Kỳ sau">${ico("right", 18)}</button>
+      <span class="spacer"></span>
+      <label class="small mute" for="pgDate">Chọn ngày</label><input type="date" id="pgDate" max="${p.today}">
+      <button class="btn btn-sm" id="pgToday">Hôm nay</button>
+    </div>
+    <div class="card"><div class="card-title">${ico("clock")}<h3>Lịch luyện tập</h3><span class="mute small">12 tháng gần nhất</span></div><div id="pgHeat"></div></div>
+    <div id="pgDetail"></div>
+    <h2 style="margin:28px 0 14px">Tổng quan dài hạn</h2>
+    <div class="pg-tiles">${pgTile("Chuỗi ngày hiện tại", p.streak + " ngày")}${pgTile("Chuỗi dài nhất", p.longest_streak + " ngày")}
+      ${pgTile("Tổng phút luyện", p.minutes, `<small class="mute">${Object.keys(p.days).length} ngày, ${p.sessions} buổi</small>`)}
+      ${pgTile("Cấu trúc đã thuộc", p.grammar.known, `<small class="mute">đang học ${p.grammar.learning}</small>`, "c-ok")}
+      ${pgTile("Từ đã đúng", p.words.mastered, `<small class="mute">cần luyện ${p.words.learning}</small>`, "c-ok")}</div>
+    <div class="card"><div class="card-title">${ico("chart")}<h3>Điểm theo tuần</h3><span class="mute small">Bấm cột để mở tuần đó</span></div>
+      ${comboChart(p.weeks, (x, long) => long ? "Tuần " + dayFmt(x.date) : dm(x.date), "week")}</div>
     <div class="grid-2">
       <div class="card"><div class="card-title"><h3>Âm sai nhiều nhất</h3></div><p class="mute small" style="margin-top:0">Xu hướng: số lần sai trên 100 từ, nửa lịch sử cũ so với nửa mới.</p>
         <table><tr><th>Âm</th><th>Lần sai</th><th>Ví dụ</th><th>Xu hướng</th></tr>
         ${p.phonemes.map(x => `<tr><td><b>/${esc(x.ipa)}/</b></td><td>${x.count}</td><td>${x.words.map(esc).join(", ")}</td><td>${trend(x)}</td></tr>`).join("") || `<tr><td colspan="4" class="mute">Chưa có âm sai.</td></tr>`}</table></div>
       <div class="card"><div class="card-title"><h3>Từ hay sai nhất</h3></div>
         <table><tr><th>Từ</th><th>Lần sai</th><th>Chính xác TB</th></tr>
-        ${p.words.map(w => `<tr><td><button class="chip" data-tts="${esc(w.word)}" title="Bấm để nghe">${esc(w.word)}</button></td><td>${w.count}</td><td class="c-${cls(w.avg_accuracy)}"><b>${fmt(w.avg_accuracy)}</b></td></tr>`).join("") || `<tr><td colspan="3" class="mute">Chưa có.</td></tr>`}</table></div>
+        ${p.weak_words.map(w => `<tr><td><button class="chip" data-tts="${esc(w.word)}" title="Bấm để nghe">${esc(w.word)}</button></td><td>${w.count}</td><td class="c-${cls(w.avg_accuracy)}"><b>${fmt(w.avg_accuracy)}</b></td></tr>`).join("") || `<tr><td colspan="3" class="mute">Chưa có.</td></tr>`}</table></div>
     </div></div>`;
+  const go = (mode, date) => { PG.mode = mode; PG.date = date > p.today ? p.today : date; drawPeriod(); };
+  $("#pgSeg").onclick = e => { const b = e.target.closest("[data-mode]"); if (b) go(b.dataset.mode, PG.date); };
+  const shift = n => go(PG.mode, PG.mode === "month" ? addMonths(PG.date, n) : addDays(PG.mode === "week" ? mondayOf(PG.date) : PG.date, PG.mode === "week" ? 7 * n : n));
+  $("#pgPrev").onclick = () => shift(-1);
+  $("#pgNext").onclick = () => shift(1);
+  $("#pgDate").onchange = e => e.target.value && go(PG.mode, e.target.value);
+  $("#pgToday").onclick = () => go(PG.mode, p.today);
+  $("#pgRoot").addEventListener("click", e => {
+    const t = e.target.closest("[data-pg-day]"), s = e.target.closest("tr[data-sess]"), h = e.target.closest("tr[data-href]");
+    if (t) { go(t.dataset.pgMode || "day", t.dataset.pgDay); $("#pgRoot .pg-bar").scrollIntoView({ behavior: "smooth", block: "start" }); }
+    else if (s) toggleSession(+s.dataset.sess);
+    else if (h) location.hash = h.dataset.href;
+  });
+  drawPeriod();
 }
 
 // ============================================================ cài đặt

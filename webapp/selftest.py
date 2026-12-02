@@ -124,7 +124,24 @@ def wordbook_check(c, sid):
     assert r.status_code == 200 and r.headers["content-type"] == "audio/mpeg", r.text[:200]
 
 
+# Tiến độ: chuỗi dài nhất, ranh giới tuần/tháng, đếm lượt vừa lên Thuộc đúng một lần.
+assert webapp.longest_streak(["2026-01-01", "2026-01-02", "2026-01-04", "2026-01-05", "2026-01-06"]) == 3
+assert webapp.period("week", dt.date(2026, 12, 6)) == (dt.date(2026, 11, 30), dt.date(2026, 12, 7), dt.date(2026, 11, 23))
+assert webapp.period("month", dt.date(2026, 12, 31)) == (dt.date(2026, 12, 1), dt.date(2027, 1, 1), dt.date(2026, 11, 1))
+_rs = webapp.db.exec_("INSERT INTO sessions(started, mode, settings, items) VALUES (?,?,?,?)", ("2026-01-01T09:00:00", "review",
+                      webapp.db.js({"review": [{"pattern_id": -7, "pattern": "selftest"}]}), "[]"))
+try:
+    for i, st in enumerate(("learning", "known", "known")):
+        webapp.db.exec_("INSERT INTO turns(session_id, q_idx, status, claude, claude_status, created) VALUES (?,0,'ok',?,'done',?)",
+                        (_rs, webapp.db.js({"passed": True, "srs": {"status": st}}), f"2026-01-0{i + 1}T09:00:00"))
+    ev = [e for e in webapp.srs_events() if e["id"] == -7]
+    assert [e["became"] for e in ev] == [False, True, False] and ev[1]["day"] == "2026-01-02", ev
+finally:
+    webapp.db.exec_("DELETE FROM sessions WHERE id=?", (_rs,))
+
 c = TestClient(webapp.app)
+for _p in ("/api/progress", "/api/progress/day?date=2026-01-01", "/api/progress/range?kind=week&date=2026-01-01", "/api/progress/range?kind=month"):
+    assert c.get(_p).status_code == 200, _p
 assert c.get("/").status_code == 200
 assert c.get("/static/app.js").status_code == 200 and c.get("/static/app.css").status_code == 200
 assert c.get("/static/../app.py").status_code == 404 and c.get("/static/x.js").status_code == 404

@@ -47,6 +47,8 @@ CREATE TABLE IF NOT EXISTS pron_word_events (
   turn_id INTEGER REFERENCES turns(id) ON DELETE SET NULL, session_id INTEGER, kind TEXT NOT NULL, score REAL,
   phonemes TEXT, text TEXT, created TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS pwe_word ON pron_word_events(word_id);
+-- Nhận xét tuần của Claude (màn Tiến độ), khoá là ngày thứ Hai đầu tuần; tạo khi bấm nút, lưu để không gọi lại
+CREATE TABLE IF NOT EXISTS week_notes (week TEXT PRIMARY KEY, text TEXT NOT NULL, created TEXT NOT NULL);
 """
 
 

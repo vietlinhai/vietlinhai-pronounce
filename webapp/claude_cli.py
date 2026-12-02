@@ -249,6 +249,24 @@ Trả về đúng một JSON:
     return await ask_json(prompt, check)
 
 
+async def week_note(stats: dict) -> str:
+    """Nhận xét tuần ngắn cho màn Tiến độ, dựa trên số liệu tuần này và tuần trước."""
+    prompt = f"""Số liệu một tuần luyện nói tiếng Anh của anh Linh (người Việt) trong app luyện nói, kèm tuần trước để so sánh (JSON):
+{json.dumps(stats, ensure_ascii=False)}
+Ý nghĩa: minutes = số phút nói, pron = điểm phát âm Azure trung bình (0-100), lang = điểm ngôn ngữ Claude trung bình (ngữ pháp, từ vựng, nội dung),
+known_new = số cấu trúc câu mới thuộc, mastered_new = số từ mới đọc đúng, top_grammar = lỗi cấu trúc mắc nhiều nhất, top_words = từ đọc sai nhiều nhất, days = từng ngày.
+
+Viết nhận xét tuần 3-5 câu tiếng Việt, gọi người học là anh: tuần này tiến hay lùi ở đâu (dựa đúng số liệu), nên tập trung lỗi nào, tuần sau làm gì cụ thể.
+Không khen chung chung, không bịa số liệu không có ở trên. Trả về JSON: {{"text": "..."}}"""
+
+    def check(d):
+        d["text"] = str(d["text"]).strip()
+        if not d["text"]:
+            raise ValueError("trống")
+
+    return (await ask_json(prompt, check))["text"]
+
+
 async def word_info(words: list[str]) -> dict[str, dict]:
     """Thông tin cho Sổ từ phát âm, hỏi một lần khi từ mới vào sổ. Trả {từ: info}; từ Claude bỏ sót thì không có trong kết quả."""
     prompt = f"""Anh Linh (người Việt) đọc sai các từ tiếng Anh dưới đây khi luyện nói (Azure nhận dạng giọng nói và chấm phát âm).
