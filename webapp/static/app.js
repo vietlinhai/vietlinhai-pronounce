@@ -207,10 +207,8 @@ const MODES = {
   pairs: { name: "Cặp âm dễ nhầm", desc: "ship/sheep, think/sink, light/right, âm cuối...", base: "phat-am/cap-am", icon: "wave" },
   shadow: { name: "Nhại giọng", desc: "App đọc mẫu, anh đọc theo, Azure chấm theo câu mẫu.", base: "phat-am/nhai-giong", icon: "headphones" },
   review: { name: "Ôn cấu trúc câu", desc: "Ôn các cấu trúc anh từng nói sai, theo lịch lặp lại ngắt quãng.", base: "cau-truc/on-tap", icon: "blocks" },
-};
-const SOON = {
-  "nghe": ["Nghe", "Luyện nghe hiểu với giọng đọc Azure, nhiều tốc độ."],
-  "doc": ["Đọc", "Luyện đọc to đoạn văn dài, chấm phát âm và ngữ điệu."],
+  listen: { name: "Nghe", desc: "Nghe chép chính tả: Azure đọc từng câu, anh gõ lại, rồi nói lại câu đó để chấm phát âm.", base: "nghe", icon: "headphones" },
+  read: { name: "Đọc to", desc: "Dán một đoạn văn hoặc để Claude soạn, đọc từng câu, Azure chấm và tô màu từng từ trên đoạn.", base: "doc", icon: "book" },
 };
 const NAV = [
   { path: "", label: "Trang chủ", icon: "home" },
@@ -220,15 +218,15 @@ const NAV = [
     { path: "phat-am/so-tu", label: "Sổ từ phát âm" }, { path: "phat-am/cap-am", label: "Cặp âm dễ nhầm" }, { path: "phat-am/nhai-giong", label: "Nhại giọng" }] },
   { path: "cau-truc", label: "Cấu trúc câu", icon: "blocks", children: [
     { path: "cau-truc/so", label: "Sổ cấu trúc câu" }, { path: "cau-truc/on-tap", label: "Ôn tập" }] },
-  { path: "nghe", label: "Nghe", icon: "headphones", soon: true },
-  { path: "doc", label: "Đọc", icon: "book", soon: true },
+  { path: "nghe", label: "Nghe", icon: "headphones" },
+  { path: "doc", label: "Đọc to", icon: "book" },
   { path: "tien-do", label: "Tiến độ", icon: "chart" },
   { path: "lich-su", label: "Lịch sử", icon: "clock" },
   { path: "cai-dat", label: "Cài đặt", icon: "gear" },
 ];
 function renderNav() {
   const link = (it, top) => `<a class="nav-item" href="#/${it.path}${it.children ? "/" + it.children[0].path.split("/")[1] : ""}" data-path="${it.path}" title="${esc(it.label)}">
-    ${top ? ico(it.icon) : ""}<span class="nav-label">${esc(it.label)}</span>${it.soon ? `<span class="nav-soon">sắp có</span>` : ""}</a>`;
+    ${top ? ico(it.icon) : ""}<span class="nav-label">${esc(it.label)}</span></a>`;
   $("#nav").innerHTML = NAV.map(it => link(it, true) + (it.children ? `<div class="nav-sub">${it.children.map(c => link(c)).join("")}</div>` : "")).join("");
   $("#collapse").innerHTML = ico("chevrons", 18);
   $("#collapse").onclick = () => { store.set("sideMin", store.get("sideMin") === "1" ? "0" : "1"); applySide(); };
@@ -260,7 +258,7 @@ async function route() {
   leaveRun();
   const pat = path.match(/^cau-truc\/so\/(\d+)$/);
   const mode = Object.keys(MODES).find(k => MODES[k].base === path);
-  const page = path === "" ? renderHome : path === "phat-am/so-tu" ? renderWordbook : pat ? () => renderPattern(+pat[1]) : mode ? () => renderSetup(mode) : SOON[path] ? () => renderSoon(path)
+  const page = path === "" ? renderHome : path === "phat-am/so-tu" ? renderWordbook : pat ? () => renderPattern(+pat[1]) : mode ? () => renderSetup(mode)
     : { "tien-do": renderProgress, "lich-su": renderHistory, "cau-truc/so": renderGrammar, "cai-dat": renderSettings, "phat-am": () => (location.hash = "#/phat-am/so-tu"),
         "cau-truc": () => (location.hash = "#/cau-truc/so") }[path];
   view().scrollTop = 0; scrollTo(0, 0);
@@ -297,12 +295,6 @@ async function renderHome() {
     <div class="grid">${["script", "free", "shadow", "pairs"].map(k => `<a class="tile" href="#/${MODES[k].base}"><div class="tile-ico">${ico(MODES[k].icon, 22)}</div>
       <h3>${MODES[k].name}</h3><p>${MODES[k].desc}</p></a>`).join("")}</div></div>`;
   if ($("#homeWords")) $("#homeWords").onclick = () => startWordbook({ count: 10 }).catch(e => toast(e.message, "error"));
-}
-
-function renderSoon(path) {
-  const [title, text] = SOON[path];
-  view().innerHTML = `<div class="page">${pageHead(esc(title))}<div class="card">${empty("sparkle", "Sắp có", esc(text) + " Phần này đang được làm, các bản sau sẽ mở.",
-    `<a class="btn" href="#/">Về trang chủ</a>`)}</div></div>`;
 }
 
 // ============================================================ màn thiết lập buổi luyện
@@ -403,6 +395,53 @@ SETUP.shadow = body => {
     if (items.some(s => s.length > 3000)) return setupError("Đoạn quá dài: tối đa 3000 ký tự mỗi lần đọc. Anh chia thành vài đoạn nhỏ hơn.");
     store.set("shText", $("#shText").value); store.set("shSplit", $("#shSplit").value);
     startSession("shadow", items, whole ? "Cả đoạn" : "", { whole }).catch(setupError);
+  };
+};
+
+const LEVELS = { easy: "Dễ", medium: "Vừa", hard: "Khó" };
+SETUP.listen = body => {
+  body.innerHTML = `<p class="mute" style="margin-top:0">Claude soạn 10 câu, ưu tiên các cấu trúc trong Sổ cấu trúc câu và các từ trong Sổ từ phát âm.
+    Mỗi câu: nghe (nghe lại, nghe chậm được), gõ lại câu nghe được, bấm Kiểm tra, rồi bấm mic nói lại câu đó.</p>
+    <div class="form-grid">
+      <label class="field">Chủ đề<select id="lsTopic">${opts(TOPICS, store.get("lsTopic", "job"))}</select></label>
+      <label class="field">Độ khó<select id="lsLevel">${opts(LEVELS, store.get("lsLevel", "medium"))}</select></label>
+    </div>
+    <div class="row" style="margin-top:16px"><button class="btn btn-primary btn-lg" id="lsStart">${ico("sparkle")} Soạn 10 câu và bắt đầu</button></div>`;
+  $("#lsStart").onclick = () => {
+    const st = { kind: "dictation", topic: $("#lsTopic").value, level: $("#lsLevel").value };
+    store.set("lsTopic", st.topic); store.set("lsLevel", st.level);
+    busy($("#lsStart"), "Claude đang soạn 10 câu (khoảng 20 giây)...", async () => {
+      const { sentences } = await api("/api/gen-text", { method: "POST", json: st });
+      await startSession("listen", sentences, `${TOPICS[st.topic]} · ${LEVELS[st.level]}`, st);
+    });
+  };
+};
+
+const STYLES = { linkedin: "Bài LinkedIn", email: "Email công việc", script: "Kịch bản video", story: "Câu chuyện ngắn" };
+// Tách đoạn thành câu: xuống dòng, hoặc sau . ! ? (kể cả có ngoặc kép đóng). shortcut: "e.g." hay "Mr." cũng bị tách, ít gặp trong bài nói.
+const splitSentences = text => text.split(/\n+|(?<=[.!?]["”')]?)\s+/).map(s => s.trim()).filter(s => /[a-z0-9]/i.test(s));
+SETUP.read = body => {
+  body.innerHTML = `<label class="field">Đoạn văn (bài LinkedIn, email, kịch bản video...)
+      <textarea id="rdText" style="min-height:180px" placeholder="Dán đoạn văn tiếng Anh vào đây, hoặc để Claude soạn ở dưới."></textarea></label>
+    <div class="card tight" style="box-shadow:none;background:#f8fafc;margin-top:12px"><div class="form-grid">
+      <label class="field">Chủ đề<select id="rdTopic">${opts(TOPICS, store.get("rdTopic", "ai"))}</select></label>
+      <label class="field">Loại<select id="rdStyle">${opts(STYLES, store.get("rdStyle", "linkedin"))}</select></label>
+      <label class="field">Độ khó<select id="rdLevel">${opts(LEVELS, store.get("rdLevel", "medium"))}</select></label></div>
+      <button class="btn btn-sm" id="rdGen">${ico("sparkle", 16)} Để Claude soạn đoạn văn</button></div>
+    <p class="mute small">App chia đoạn thành từng câu. Anh đọc từng câu, Azure chấm theo câu (thấy từ bỏ sót, đọc sai, đọc thêm), từ đọc sai tự vào Sổ từ phát âm.</p>
+    <div class="row" style="margin-top:8px"><button class="btn btn-primary btn-lg" id="rdStart">${ico("mic")} Bắt đầu đọc</button></div>`;
+  $("#rdText").value = store.get("rdText", "");
+  $("#rdGen").onclick = () => {
+    const st = { kind: "passage", topic: $("#rdTopic").value, style: $("#rdStyle").value, level: $("#rdLevel").value };
+    ["Topic", "Style", "Level"].forEach(k => store.set("rd" + k, st[k.toLowerCase()]));
+    busy($("#rdGen"), "Claude đang soạn (khoảng 20 giây)...", async () => { $("#rdText").value = (await api("/api/gen-text", { method: "POST", json: st })).text; });
+  };
+  $("#rdStart").onclick = () => {
+    const text = $("#rdText").value.trim(), items = splitSentences(text);
+    if (!items.length) return setupError("Chưa có đoạn văn nào.");
+    if (items.some(s => s.length > 3000)) return setupError("Có câu dài quá 3000 ký tự. Anh thêm dấu chấm hoặc xuống dòng để chia nhỏ.");
+    store.set("rdText", text);
+    startSession("read", items, items[0].slice(0, 60) + (items[0].length > 60 ? "..." : ""), {}).catch(setupError);
   };
 };
 
@@ -540,7 +579,7 @@ SETUP.pairs = body => {
 
 // ============================================================ buổi luyện: một câu một màn
 // S.turns[q] = mọi lần nói của câu q (lần 1, lần 2...), S.view[q] = id lần đang xem.
-const S = { sess: null, items: [], planned: [], idx: 0, turns: {}, view: {}, followups: {}, phase: null, phaseQ: -1, waitFollow: false };
+const S = { sess: null, items: [], planned: [], idx: 0, turns: {}, dict: {}, view: {}, followups: {}, phase: null, phaseQ: -1, waitFollow: false };
 const isQA = () => !!MODES[S.sess.mode].qa;
 const isReview = () => S.sess.mode === "review";
 const REVIEW_KINDS = { a: ["Nói lại câu đúng", "Câu anh từng nói sai. Nói lại câu này cho đúng."],
@@ -553,12 +592,21 @@ function bestTurn(q) {  // lần có điểm cao nhất, dùng tính tổng bu�
   for (const t of S.turns[q] || []) if (t.status === "ok" && (!best || (turnScore(t) ?? 0) >= (turnScore(best) ?? 0))) best = t;
   return best;
 }
+function qScore(q) {  // điểm một câu, giống app.py: bài Nghe = trung bình chép chính tả và nói lại
+  const b = bestTurn(q), p = b ? turnScore(b) : null;
+  return S.sess.mode === "listen" ? avg([S.dict[q]?.claude.score, p]) : p;
+}
+const isListen = () => S.sess.mode === "listen";
 const viewedTurn = q => { const ts = S.turns[q] || []; return ts.find(t => t.id === S.view[q]) || ts[ts.length - 1] || null; };
 
 function loadSession(s) {
   S.sess = { id: s.id, mode: s.mode, topic: s.topic || "", settings: s.settings || {}, report: s.report || null };
-  S.items = [...s.items]; S.planned = s.items; S.turns = {}; S.view = {}; S.followups = {}; S.phase = null;
-  for (const t of s.turns || []) { (S.turns[t.q_idx] ||= []).push(t); if (t.prompt) S.items[t.q_idx] = t.prompt; }
+  S.items = [...s.items]; S.planned = s.items; S.turns = {}; S.dict = {}; S.view = {}; S.followups = {}; S.phase = null;
+  for (const t of s.turns || []) {
+    if (t.status === "dict") S.dict[t.q_idx] = t;
+    else (S.turns[t.q_idx] ||= []).push(t);
+    if (t.prompt) S.items[t.q_idx] = t.prompt;
+  }
   for (const t of s.turns || []) if (t.claude_status === "pending") pollTurn(t);
 }
 async function startSession(mode, items, topic, settings = {}) {
@@ -627,6 +675,7 @@ function renderRun() {
   $("#dMine").onclick = () => { const t = viewedTurn(S.idx); if (t?.wav) Player.play("/api/recording/" + t.id); };
   $("#dEnd").onclick = finishSession;
   $("#dots").onclick = e => { const d = e.target.closest(".dot"); if (d) goTo(+d.dataset.q); };
+  $("#qHint").onclick = e => { const x = e.target.closest(".sent[data-q]"); if (x) goTo(+x.dataset.q); else if (e.target.closest("#dictCheck")) checkDict(); };
   $("#result").onclick = e => {
     const b = e.target.closest("[data-att],[data-retry]");
     if (!b) return;
@@ -648,6 +697,8 @@ function goTo(i, auto = false) {
     $("#qLabel").textContent = label;
     $("#qHint").innerHTML = `<p class="mute" style="margin:8px 0 0">${how}${it.kind === "c" ? "" : ` Cấu trúc: <b>${esc(it.pattern)}</b>`}</p>`;
   }
+  if (S.sess.mode === "read") $("#qLabel").textContent = "Đọc to câu này";
+  if (isListen()) renderDict();
   const wi = wbItem(i);
   if (wi) {
     $("#qLabel").textContent = wi.kind === "word" ? "Đọc từ" : "Đọc từ trong câu";
@@ -656,17 +707,59 @@ function goTo(i, auto = false) {
     $("#qHint").innerHTML = wbHint(wi);
   }
   renderDots(); renderResult(); renderDock();
-  if (auto && !isReview() && !(S.turns[i] || []).length)  // câu mới: đọc câu hỏi xong mới thu, tránh thu tiếng loa
-    playTTS(text).then(ok => { if (ok && S.idx === i && $("#runRoot") && !Rec.active && !S.phase) setTimeout(doRecord, 250); });
+  if (auto && !isReview() && S.sess.mode !== "read" && !(S.turns[i] || []).length && !S.dict[i])  // câu mới: đọc câu hỏi xong mới thu, tránh thu tiếng loa
+    playTTS(text).then(ok => { if (!isListen() && ok && S.idx === i && $("#runRoot") && !Rec.active && !S.phase) setTimeout(doRecord, 250); });
 }
 
+// Bài Nghe: chưa kiểm tra thì giấu câu, hiện ô gõ; kiểm tra rồi thì hiện câu gốc và từng từ đúng / sai / thiếu.
+function renderDict() {
+  const d = S.dict[S.idx];
+  $("#qLabel").textContent = "Nghe và chép lại";
+  if (!d) {
+    $("#qText").innerHTML = `<span class="mute">Câu ${S.idx + 1}: bấm Nghe, gõ lại câu nghe được</span>`;
+    $("#qHint").innerHTML = `<div class="row" style="max-width:820px;margin:0 auto"><input id="dictIn" class="grow" placeholder="Gõ câu anh nghe được rồi bấm Enter" autocomplete="off" spellcheck="false">
+      <button class="btn btn-primary" id="dictCheck">${ico("check", 16)} Kiểm tra</button></div>`;
+    $("#dictIn").onkeydown = e => { if (e.key === "Enter") checkDict(); };
+    return;
+  }
+  const c = d.claude, cl = { ok: "ok", wrong: "bad", miss: "Omission", extra: "Insertion" };
+  const tip = x => ({ ok: "Đúng", wrong: `Anh gõ: ${x.typed}`, miss: "Anh gõ thiếu từ này", extra: "Anh gõ thừa" }[x.t]);
+  $("#qHint").innerHTML = `<div class="said" style="text-align:left;max-width:820px;margin:12px auto 0"><h4>Anh gõ: ${esc(d.recognized_text)}</h4>
+    <div class="score-line">${ring(c.score)}<div><div class="words">${c.words.map(x => `<span class="w ${cl[x.t]}" data-tip="${esc(tip(x))}">${esc(x.w)}</span>`).join(" ")}</div>
+    <p class="small mute" style="margin:6px 0 0">Đúng ${c.correct}/${c.total} từ · đỏ = gõ sai (rê chuột xem anh gõ gì) · gạch ngang = thiếu · viền đứt = thừa</p></div></div>
+    <p class="mute" style="margin:10px 0 0">Giờ bấm mic (hoặc <kbd>Space</kbd>) nói lại câu này để chấm phát âm.</p></div>`;
+}
+async function checkDict() {
+  const inp = $("#dictIn"), q = S.idx, sessId = S.sess.id;
+  if (!inp || !inp.value.trim()) return toast("Anh gõ câu nghe được trước đã.", "warn");
+  $("#dictCheck").disabled = true;
+  try {
+    const t = await api("/api/dictation", { method: "POST", json: { session_id: sessId, q_idx: q, typed: inp.value } });
+    if (S.sess?.id !== sessId) return;
+    S.dict[q] = t;
+    if (S.idx === q && $("#runRoot")) { $("#qText").textContent = S.items[q]; renderDict(); renderDots(); renderResult(); renderDock(); }
+  } catch (e) { toast(e.message, "error"); if ($("#dictCheck")) $("#dictCheck").disabled = false; }
+}
+const wordSpans = ws => (ws || []).map(w => {
+  const et = w.error_type && w.error_type !== "None" ? w.error_type : "";
+  const ph = (w.bad_phonemes || []).map(p => `/${p.ipa}/ ${Math.round(p.score)}`).join(", ");
+  const ub = (w.prosody || []).includes("UnexpectedBreak");
+  const tip = [`${w.word}: ${fmt(w.accuracy)} điểm`, et === "Omission" ? "Bỏ sót từ này" : et === "Insertion" ? "Nói thêm, không có trong câu mẫu" : et === "Mispronunciation" ? "Phát âm sai" : "",
+    ph ? "Âm sai: " + ph : "", ub ? `Ngắt sai chỗ trước từ này (${w.pause} giây)` : ""].filter(Boolean).join("\n");
+  return `<span class="w ${et === "Omission" || et === "Insertion" ? et : cls(w.accuracy)}${ub ? " ub" : ""}" data-tip="${esc(tip)}">${esc(w.word)}</span>`;
+}).join(" ");
+// Bài Đọc to: cả đoạn, câu đã đọc tô theo lần đọc tốt nhất, câu đang đọc có khung
+const passageHtml = (cur = S.idx) => `<div class="passage">${S.items.map((s, q) => { const b = bestTurn(q);
+  return `<span class="sent${q === cur ? " cur" : ""}" data-q="${q}" title="Câu ${q + 1}">${b ? wordSpans(b.azure.words) : esc(s)}</span>`; }).join(" ")}</div>`;
+
 function renderDots() {
-  const done = S.items.filter((_, q) => (S.turns[q] || []).length).length;
+  if (S.sess.mode === "read" && $("#qHint")) $("#qHint").innerHTML = passageHtml();
+  const done = S.items.filter((_, q) => (S.turns[q] || []).length || S.dict[q]).length;
   $("#runBar").style.width = (done * 100 / S.items.length) + "%";
   $("#dots").innerHTML = S.items.map((_, q) => {
-    const ts = S.turns[q] || [], b = bestTurn(q), sc = b ? turnScore(b) : null;
-    const tip = `Câu ${q + 1}` + (b ? ` · ${fmt(sc)} điểm` : ts.length ? " · quá ngắn" : " · chưa nói") + (ts.length > 1 ? ` (${ts.length} lần)` : "");
-    return `<button class="dot ${b ? cls(sc) : ts.length ? "short" : ""}${q === S.idx ? " cur" : ""}" data-q="${q}" title="${tip}" aria-label="${tip}" role="tab" aria-selected="${q === S.idx}">${q + 1}</button>`;
+    const ts = S.turns[q] || [], sc = qScore(q);
+    const tip = `Câu ${q + 1}` + (sc != null ? ` · ${fmt(sc)} điểm` : ts.length ? " · quá ngắn" : " · chưa nói") + (ts.length > 1 ? ` (${ts.length} lần)` : "");
+    return `<button class="dot ${sc != null ? cls(sc) : ts.length ? "short" : ""}${q === S.idx ? " cur" : ""}" data-q="${q}" title="${tip}" aria-label="${tip}" role="tab" aria-selected="${q === S.idx}">${q + 1}</button>`;
   }).join("");
 }
 
@@ -675,7 +768,7 @@ function renderResult() {
   const mine = S.phase && S.phaseQ === S.idx;  // đang thu/chấm đúng câu đang xem
   box.classList.toggle("dim", !!mine);
   if (!ts.length) {
-    box.innerHTML = mine ? "" : `<div class="card">${empty("mic", "Chưa trả lời câu này", `Bấm nút mic ở dưới hoặc phím <kbd>Space</kbd> để nói. Im khoảng ${S.sess.settings.whole ? 4 : 2} giây là tự dừng.`)}</div>`;
+    box.innerHTML = mine ? "" : isListen() && !S.dict[S.idx] ? "" : `<div class="card">${empty("mic", isListen() ? "Chưa nói lại câu này" : "Chưa trả lời câu này", `Bấm nút mic ở dưới hoặc phím <kbd>Space</kbd> để nói. Im khoảng ${S.sess.settings.whole ? 4 : 2} giây là tự dừng.`)}</div>`;
     return;
   }
   const t = viewedTurn(S.idx), best = bestTurn(S.idx);
@@ -699,7 +792,7 @@ function renderDock() {
   $("#dEnd").disabled = rec;
   const mic = $("#dMic");
   mic.classList.toggle("rec", rec);
-  mic.disabled = S.phase === "azure";
+  mic.disabled = S.phase === "azure" || (isListen() && !S.dict[S.idx]);  // bài Nghe: chép xong mới nói lại
   mic.innerHTML = ico(rec ? "stop" : "mic", rec ? 28 : 34);
   mic.setAttribute("aria-label", rec ? "Dừng nói" : "Bắt đầu nói");
   const st = $("#dockState");
@@ -710,6 +803,7 @@ function renderDock() {
   else if (S.waitFollow) st.innerHTML = `<span class="spin"></span> Claude đang viết câu hỏi nối tiếp...`;
   else if (t?.claude_status === "pending") st.innerHTML = `<span class="spin"></span> Claude đang phân tích câu trả lời... anh cứ sang câu tiếp`;
   else if (Player.playing) st.innerHTML = `${ico("speaker", 16)} Đang phát...`;
+  else if (isListen() && !S.dict[S.idx]) st.innerHTML = `<span class="mute">Nghe câu, gõ lại vào ô rồi bấm Enter. Kiểm tra xong mới nói lại được.</span>`;
   else st.innerHTML = `<span class="mute">${ts.length ? (last ? "Câu cuối rồi. Bấm Tổng kết để xem kết quả buổi." : "Bấm → để sang câu sau, hoặc R để nói lại.") : "Bấm mic hoặc phím Space để nói."}</span>`;
 }
 
@@ -723,7 +817,7 @@ function onLevel(rms, t) {
 
 async function doRecord() {
   if (Rec.active) { Rec.stopNow = true; return; }
-  if (S.phase || !S.sess) return;
+  if (S.phase || !S.sess || (isListen() && !S.dict[S.idx])) return;
   const sessId = S.sess.id, qIdx = S.idx, prompt = S.items[qIdx];
   const whole = !!S.sess.settings.whole;  // đọc cả đoạn: cho ngắt hơi lâu hơn và thu dài hơn
   S.phase = "rec"; S.phaseQ = qIdx; levels.length = 0;
@@ -809,14 +903,7 @@ async function goNext() {
 // ============================================================ kết quả một lần nói
 function wordsHtml(words, qa) {
   const ws = words || [];
-  return `<div class="words">${ws.map(w => {
-    const et = w.error_type && w.error_type !== "None" ? w.error_type : "";
-    const ph = (w.bad_phonemes || []).map(p => `/${p.ipa}/ ${Math.round(p.score)}`).join(", ");
-    const ub = (w.prosody || []).includes("UnexpectedBreak");
-    const tip = [`${w.word}: ${fmt(w.accuracy)} điểm`, et === "Omission" ? "Bỏ sót từ này" : et === "Insertion" ? "Nói thêm, không có trong câu mẫu" : et === "Mispronunciation" ? "Phát âm sai" : "",
-      ph ? "Âm sai: " + ph : "", ub ? `Ngắt sai chỗ trước từ này (${w.pause} giây)` : ""].filter(Boolean).join("\n");
-    return `<span class="w ${et === "Omission" || et === "Insertion" ? et : cls(w.accuracy)}${ub ? " ub" : ""}" data-tip="${esc(tip)}">${esc(w.word)}</span>`;
-  }).join(" ")}</div>
+  return `<div class="words">${wordSpans(ws)}</div>
   <div class="legend"><span><i style="background:var(--ok)"></i>≥ 80</span><span><i style="background:var(--mid)"></i>60–79</span><span><i style="background:var(--bad)"></i>&lt; 60</span>
     ${qa ? "" : "<span>gạch ngang = bỏ sót</span><span>viền đứt = nói thêm</span>"}${ws.some(w => (w.prosody || []).includes("UnexpectedBreak")) ? "<span>vạch đỏ bên trái = ngắt sai chỗ</span>" : ""}
     <span>Rê chuột vào từ để xem điểm và âm sai</span></div>`;
@@ -901,15 +988,15 @@ async function finishSession() {
 }
 function weakItems() {
   if (isReview() || S.sess.settings.wb) return S.items.map((text, q) => ({ text, q })).filter(x => !(S.turns[x.q] || []).some(t => t.claude?.passed));
-  return S.items.map((text, q) => ({ text, q, b: bestTurn(q) })).filter(x => !x.b || turnScore(x.b) < 80);
+  return S.items.map((text, q) => ({ text, q, sc: qScore(q) })).filter(x => x.sc == null || x.sc < 80);
 }
 function renderSummary() {
   const s = S.sess, r = s.report, m = MODES[s.mode], weak = weakItems();
   const rows = S.items.map((text, q) => {
-    const ts = S.turns[q] || [], b = bestTurn(q), sc = b ? turnScore(b) : null;
-    return `<tr class="click" data-q="${q}"><td><span class="dot ${b ? cls(sc) : ts.length ? "short" : ""}" style="display:inline-grid;place-items:center">${q + 1}</span></td>
-      <td>${esc(text.length > 140 ? text.slice(0, 140) + "..." : text)}</td><td>${ts.length ? ts.length + " lần" : `<span class="mute">chưa nói</span>`}</td>
-      <td>${b ? `<b class="c-${cls(sc)}">${fmt(sc)}</b>` : "–"}</td></tr>`;
+    const ts = S.turns[q] || [], sc = qScore(q), d = S.dict[q];
+    return `<tr class="click" data-q="${q}"><td><span class="dot ${sc != null ? cls(sc) : ts.length ? "short" : ""}" style="display:inline-grid;place-items:center">${q + 1}</span></td>
+      <td>${esc(text.length > 140 ? text.slice(0, 140) + "..." : text)}</td><td>${d ? `chép ${fmt(d.claude.score)} · ` : ""}${ts.length ? ts.length + " lần nói" : `<span class="mute">chưa nói</span>`}</td>
+      <td>${sc != null ? `<b class="c-${cls(sc)}">${fmt(sc)}</b>` : "–"}</td></tr>`;
   }).join("");
   let rep;
   if (!r) rep = `<div class="card">${empty("flag", "Buổi này chưa tổng kết", "Bấm để tính điểm buổi và nhờ Claude viết nhận xét tổng thể.", `<button class="btn btn-primary" id="sumFinish">Tổng kết buổi này</button>`)}</div>`;
@@ -922,14 +1009,17 @@ function renderSummary() {
       : r.claude_status === "error" ? `<p class="mute small">Chưa có nhận xét tổng thể của Claude (${esc(c.error || "lỗi")}). Phần điểm vẫn đúng.</p>` : "";
     rep = `<div class="card"><div class="score-line" style="gap:32px">${ring(r.score, "lg")}
         <div style="flex:1"><h2>Điểm buổi ${fmt(r.score)}/100</h2><p class="mute small" style="margin:6px 0 0">${esc(r.formula)}.</p>
-          <p class="small" style="margin:6px 0 0">Đã làm <b>${r.n_done}/${r.n_items}</b> câu</p></div></div>
-      <div class="grid-2"><div><h4 style="margin-bottom:8px">Phát âm (Azure)</h4><div class="subscores">${[["Điểm tổng", a.pron], ["Chính xác", a.accuracy], ["Trôi chảy", a.fluency], ["Ngữ điệu", a.prosody], ["Đầy đủ", a.completeness]]
+          <p class="small" style="margin:6px 0 0">Đã làm <b>${r.n_done}/${r.n_items}</b> câu${r.wpm && s.mode === "read" ? ` · tốc độ đọc <b>${r.wpm} từ/phút</b> (tự nhiên khoảng 130 đến 160)` : ""}</p></div></div>
+      <div class="grid-2"><div><h4 style="margin-bottom:8px">Phát âm (Azure)</h4><div class="subscores">${[["Chép chính tả", a.dict], ["Điểm tổng", a.pron], ["Chính xác", a.accuracy], ["Trôi chảy", a.fluency], ["Ngữ điệu", a.prosody], ["Đầy đủ", a.completeness]]
           .filter(x => x[1] != null).map(x => subscore(...x)).join("")}</div></div>
         ${m.qa ? `<div><h4 style="margin-bottom:8px">Ngôn ngữ (Claude)</h4><div class="subscores">${subscore("Ngữ pháp", a.grammar)}${subscore("Từ vựng, độ tự nhiên", a.vocab)}${subscore("Nội dung", a.content)}</div></div>` : ""}</div>
       ${r.pron_errors.length ? `<div class="said"><h4>Lỗi phát âm lặp lại nhiều nhất</h4><ul class="tight">${r.pron_errors.map(p => `<li><b>/${esc(p.ipa)}/</b> sai ${p.count} lần, trong: ${p.words.map(esc).join(", ")}</li>`).join("")}</ul></div>` : ""}
       ${m.qa && grammar && grammar.length ? `<div class="said"><h4>Lỗi ngữ pháp lặp lại nhiều nhất</h4><ul class="tight">${grammar.map(x => `<li>${esc(x)}</li>`).join("")}</ul></div>` : ""}
+      ${r.wb_words?.length ? `<div class="said"><h4>Từ đọc sai, đã tự ghi vào <a href="#/phat-am/so-tu">Sổ từ phát âm</a> (${r.wb_words.length})</h4>
+        <div class="row">${r.wb_words.map(w => `<button class="chip" data-tts="${esc(w)}" data-speed="0.7" title="Bấm để nghe mẫu chậm">${esc(w)}</button>`).join("")}</div></div>` : ""}
       ${claudePart}</div>`;
   }
+  if (s.mode === "read") rep += `<div class="card"><div class="card-title">${ico("book")}<h3>Đoạn văn, tô theo cách anh đọc</h3><span class="mute small">Bấm một câu để xem chi tiết</span></div>${passageHtml(-1)}</div>`;
   view().innerHTML = `<div class="page" id="sumRoot" data-id="${s.id}">${pageHead("Tổng kết buổi", `${esc(m.name)}${s.topic ? " · " + esc(s.topic) : ""}`,
       `<a class="btn" href="#/${runBase()}/1">${ico("list", 18)} Xem lại từng câu</a>`)}
     ${rep}
@@ -939,7 +1029,7 @@ function renderSummary() {
       <a class="btn" href="#/">Về trang chủ</a>
       <button class="btn btn-primary btn-lg" id="sumRetry" ${weak.length ? "" : "disabled"}>${ico("redo", 18)} Luyện lại các câu yếu${weak.length ? ` (${weak.length})` : ""}</button>
     </div>${weak.length ? "" : `<p class="small mute" style="text-align:right">Câu nào cũng đạt từ 80 trở lên.</p>`}</div>`;
-  $$("#sumRoot tr[data-q]").forEach(tr => tr.onclick = () => { location.hash = `#/${runBase()}/${+tr.dataset.q + 1}`; });
+  $$("#sumRoot tr[data-q], #sumRoot .sent[data-q]").forEach(tr => tr.onclick = () => { location.hash = `#/${runBase()}/${+tr.dataset.q + 1}`; });
   $("#sumRetry").onclick = () => s.settings.wb ? startWordbook({ word_ids: [...new Set(weak.map(x => s.settings.wb[x.q].word_id))] }).catch(e => toast(e.message, "error"))
     : isReview() ? startReview({ pattern_ids: weak.map(x => s.settings.review[x.q].pattern_id) }).catch(e => toast(e.message, "error")) : startSession(s.mode, weak.map(x => x.text), (s.topic ? s.topic + " · " : "") + "luyện lại câu yếu",
     { ...s.settings, followup: false, retry_of: s.id }).catch(e => toast(e.message, "error"));
@@ -1188,7 +1278,7 @@ async function toggleSession(id) {
     cell.dataset.loaded = "1";
     cell.innerHTML = s.turns.map(t => { const l = langScore(t);
       return `<div class="pg-turn"><div class="row" style="margin:0 0 4px"><b>Câu ${t.q_idx + 1}</b><span class="mute small">${t.created.slice(11, 16)}</span><span class="spacer"></span>
-        <span class="chip ${cls(t.pron)}">Phát âm ${fmt(t.pron)}</span>${l != null ? `<span class="chip ${cls(l)}">Ngôn ngữ ${fmt(l)}</span>` : ""}
+        ${t.status === "dict" ? `<span class="chip ${cls(t.claude.score)}">Chép chính tả ${fmt(t.claude.score)}</span>` : `<span class="chip ${cls(t.pron)}">Phát âm ${fmt(t.pron)}</span>`}${l != null ? `<span class="chip ${cls(l)}">Ngôn ngữ ${fmt(l)}</span>` : ""}
         ${t.status === "too_short" ? `<span class="chip mid">quá ngắn</span>` : ""}
         ${t.wav ? `<button class="btn btn-sm" data-rec="${t.id}" title="Nghe lại giọng anh">${ico("play", 14)} Nghe lại</button>` : ""}</div>
         <p class="small mute" style="margin:0">${esc(t.prompt || t.reference_text || "")}</p><p style="margin:2px 0 0">${esc(t.recognized_text || "")}</p></div>`; }).join("")

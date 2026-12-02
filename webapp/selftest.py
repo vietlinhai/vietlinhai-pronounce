@@ -124,6 +124,46 @@ def wordbook_check(c, sid):
     assert r.status_code == 200 and r.headers["content-type"] == "audio/mpeg", r.text[:200]
 
 
+# Nghe chép chính tả: so từng từ, bỏ hoa thường và dấu câu; gõ sai, thiếu, thừa đều trừ điểm.
+_d = webapp.dict_check("I've been working here for three years.", "ive been work here for three year extra")
+assert [(x["w"], x["t"]) for x in _d["words"]] == [("I've", "wrong"), ("been", "ok"), ("working", "wrong"), ("here", "ok"), ("for", "ok"),
+                                                   ("three", "ok"), ("years.", "wrong"), ("extra", "extra")] and _d["score"] == 50.0, _d
+assert webapp.dict_check("Thanks a lot.", "thanks lot")["words"][1] == {"w": "a", "t": "miss"}
+
+
+def drop_test_session(sid, since):
+    """Xoá buổi thử, file ghi âm và các từ nó lỡ ghi vào Sổ từ phát âm (sự kiện từ không xoá theo buổi)."""
+    for t in webapp.db.q("SELECT wav FROM turns WHERE session_id=? AND wav IS NOT NULL", (sid,)):
+        (webapp.ROOT / t["wav"]).unlink(missing_ok=True)
+    webapp.db.exec_("DELETE FROM pron_word_events WHERE session_id=?", (sid,))
+    webapp.db.exec_("DELETE FROM pron_words WHERE created>=? AND id NOT IN (SELECT word_id FROM pron_word_events)", (since,))
+    webapp.db.exec_("DELETE FROM sessions WHERE id=?", (sid,))
+
+
+def listen_read_check(c):
+    """Bài Nghe: lưu câu chép thành lượt, mỗi câu chép một lần, điểm câu = trung bình chép và nói lại. Bài Đọc to: có tốc độ đọc."""
+    since = webapp.db.now()
+    sid = c.post("/api/sessions", json={"mode": "listen", "items": [SENT, "Second sentence."]}).json()["id"]
+    try:
+        d = c.post("/api/dictation", json={"session_id": sid, "q_idx": 0, "typed": SENT.lower()}).json()
+        assert d["status"] == "dict" and d["claude"]["score"] == 100, d
+        assert "error" in c.post("/api/dictation", json={"session_id": sid, "q_idx": 0, "typed": "x"}).json()
+        t = c.post("/api/assess", data={"session_id": sid, "q_idx": 0, "prompt": SENT, "reference_text": SENT},
+                   files={"audio": ("t.wav", az.synthesize_wav16k(SENT), "audio/wav")}).json()
+        rep = c.post(f"/api/sessions/{sid}/finish").json()["report"]
+        assert rep["n_done"] == 1 and rep["avg"]["dict"] == 100 and rep["score"] == round((100 + t["pron"]) / 2, 1), rep
+    finally:
+        drop_test_session(sid, since)
+    sid = c.post("/api/sessions", json={"mode": "read", "items": [SENT]}).json()["id"]
+    try:
+        t = c.post("/api/assess", data={"session_id": sid, "q_idx": 0, "prompt": SENT, "reference_text": SENT},
+                   files={"audio": ("t.wav", az.synthesize_wav16k(SENT), "audio/wav")}).json()
+        rep = c.post(f"/api/sessions/{sid}/finish").json()["report"]
+        print("đọc to:", rep["score"], rep["wpm"], "từ/phút")
+        assert rep["n_done"] == 1 and rep["wpm"] and "wb_words" in rep, rep
+    finally:
+        drop_test_session(sid, since)
+
 # Tiến độ: chuỗi dài nhất, ranh giới tuần/tháng, đếm lượt vừa lên Thuộc đúng một lần.
 assert webapp.longest_streak(["2026-01-01", "2026-01-02", "2026-01-04", "2026-01-05", "2026-01-06"]) == 3
 assert webapp.period("week", dt.date(2026, 12, 6)) == (dt.date(2026, 11, 30), dt.date(2026, 12, 7), dt.date(2026, 11, 23))
@@ -159,6 +199,7 @@ assert "experience" in t["recognized_text"].lower() and t["pron"] is not None
 assert c.get(f"/api/recording/{t['id']}").status_code == 200
 grammar_check(c, sid, t["id"])
 wordbook_check(c, sid)
+listen_read_check(c)
 assert c.get("/api/home").json()["minutes_today"] >= h["minutes_today"]
 rep = c.post(f"/api/sessions/{sid}/finish").json()["report"]
 assert rep["n_done"] == 1 and rep["score"] is not None, rep

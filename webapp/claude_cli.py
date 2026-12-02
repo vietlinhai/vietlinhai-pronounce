@@ -210,6 +210,46 @@ Return JSON: {{"questions": ["...", "..."]}} with exactly {n} items."""
     return (await ask_json(prompt, check))["questions"][:n]
 
 
+def _practice_ctx(patterns: list[str], words: list[str]) -> str:
+    return (f"Cấu trúc câu anh Linh đang học (ưu tiên dùng): {'; '.join(patterns) or '(không có)'}\n"
+            f"Từ anh Linh hay đọc sai (ưu tiên dùng): {', '.join(words) or '(không có)'}")
+
+
+async def gen_dictation(topic: str, level: str, patterns: list[str], words: list[str], n: int = 10) -> list[str]:
+    """Câu cho bài nghe chép chính tả."""
+    prompt = f"""Write {n} English sentences for a dictation exercise (listen, then type) for anh Linh, a Vietnamese professional.
+Topic: {TOPICS[topic]}. Difficulty: {LEVELS[level]} (easy: 6-10 words, common words; medium: 10-16 words; hard: 15-25 words, linking sounds, numbers spelled out).
+{_practice_ctx(patterns, words)}
+Use as many of those structures and words as fit naturally; spread them across sentences. Natural spoken American English, one sentence each, no numbering, no quotes, spell numbers as words.
+Return JSON: {{"sentences": ["...", "..."]}} with exactly {n} items."""
+
+    def check(d):
+        d["sentences"] = [str(x).strip()[:400] for x in d["sentences"] if str(x).strip()]
+        if len(d["sentences"]) < n:
+            raise ValueError("thiếu câu")
+
+    return (await ask_json(prompt, check))["sentences"][:n]
+
+
+STYLES = {"linkedin": "a LinkedIn post", "email": "a work email", "script": "a short video script spoken to camera", "story": "a short personal story"}
+
+
+async def gen_passage(topic: str, level: str, style: str, patterns: list[str], words: list[str]) -> str:
+    """Đoạn văn cho bài đọc to."""
+    prompt = f"""Write {STYLES[style]} in natural American English for anh Linh (a Vietnamese professional working in marketing and AI content) to read aloud.
+Topic: {TOPICS[topic]}. Difficulty: {LEVELS[level]}. Length: 6-10 sentences, every sentence ends with . ! or ?
+{_practice_ctx(patterns, words)}
+Use some of those structures and words where they fit naturally. No title, no hashtags, no emoji, no bullet points.
+Return JSON: {{"text": "..."}}"""
+
+    def check(d):
+        d["text"] = str(d["text"]).strip()[:3000]
+        if len(d["text"].split()) < 20:
+            raise ValueError("đoạn quá ngắn")
+
+    return (await ask_json(prompt, check))["text"]
+
+
 async def followup(topic: str, level: str, notes: str, question: str, answer: str, planned: str) -> str:
     prompt = f"""You are interviewing anh Linh in English. Topic: {TOPICS.get(topic, topic)}. Difficulty: {LEVELS.get(level, level)}. Context: {notes or "(none)"}.
 You asked: {question}

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import difflib
 import functools
 import hashlib
 import io
@@ -145,7 +146,7 @@ async def session_create(request: Request):
     d = await body_json(request)
     mode = d.get("mode")
     items = [str(x).strip() for x in (d.get("items") or []) if str(x).strip()]
-    if mode not in ("script", "free", "shadow", "words", "pairs") or not items:
+    if mode not in ("script", "free", "shadow", "words", "pairs", "listen", "read") or not items:
         raise az.FriendlyError("Thiếu chế độ hoặc danh sách câu.")
     sid = db.exec_(
         "INSERT INTO sessions(started, mode, topic, settings, items) VALUES (?,?,?,?,?)",
@@ -396,6 +397,59 @@ async def gen_questions(request: Request):
 
 
 @handle
+async def gen_text(request: Request):
+    """Claude soạn 10 câu nghe chép (kind=dictation) hoặc một đoạn đọc to (kind=passage), ưu tiên cấu trúc đang học và từ hay sai."""
+    d = await body_json(request)
+    kind, topic, level, style = d.get("kind"), d.get("topic"), d.get("level"), d.get("style")
+    if kind not in ("dictation", "passage") or topic not in cc.TOPICS or level not in cc.LEVELS or kind == "passage" and style not in cc.STYLES:
+        raise az.FriendlyError("Chủ đề, mức độ hoặc loại văn bản không hợp lệ.")
+    pats = [p["pattern"] for p in db.q("SELECT pattern FROM grammar_patterns WHERE status<>'known' ORDER BY due, n_mistakes DESC LIMIT 8")]
+    words = [w["word"] for w in words_due(15)]
+    try:
+        if kind == "dictation":
+            return JSONResponse({"sentences": await cc.gen_dictation(topic, level, pats, words)})
+        return JSONResponse({"text": await cc.gen_passage(topic, level, style, pats, words)})
+    except cc.ClaudeError as e:
+        raise az.FriendlyError(f"Claude chưa soạn được: {e} Bấm lại để thử.") from None
+
+
+def dict_check(ref: str, typed: str) -> dict:
+    """So câu gõ lại với câu gốc theo từng từ (bỏ hoa thường, dấu câu).
+    shortcut: "I'm" khác "I am", "10" khác "ten"; câu Claude sinh đã viết số bằng chữ, cần thì thêm bảng quy đổi."""
+    R, T = ref.split(), typed.split()
+    a, b = [norm_word(x) for x in R], [norm_word(x) for x in T]
+    out = []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if tag == "equal":
+            out += [{"w": w, "t": "ok"} for w in R[i1:i2]]
+            continue
+        typ = T[j1:j2]
+        for k, w in enumerate(R[i1:i2]):  # từ gốc gõ sai thì kèm chữ anh gõ, gõ thiếu thì "miss"
+            out.append({"w": w, "t": "wrong", "typed": typ[k]} if k < len(typ) else {"w": w, "t": "miss"})
+        out += [{"w": w, "t": "extra"} for w in typ[i2 - i1:]]
+    ok = sum(1 for x in out if x["t"] == "ok")
+    return {"words": out, "correct": ok, "total": len(R), "score": round(100 * ok / max(1, len(R), len(T)), 1)}
+
+
+@handle
+async def dictation(request: Request):
+    """Lưu một câu chép chính tả thành một lượt (status dict, không có ghi âm). Mỗi câu chỉ chấm một lần vì chấm xong là lộ câu."""
+    d = await body_json(request)
+    sid, q_idx, typed = int(d.get("session_id") or 0), int(d.get("q_idx") or 0), str(d.get("typed") or "").strip()[:1000]
+    sess = db.one("SELECT id, mode, items FROM sessions WHERE id=?", (sid,))
+    if not sess or sess["mode"] != "listen" or not 0 <= q_idx < len(sess["items"]):
+        raise az.FriendlyError("Không thấy câu này trong buổi nghe.")
+    if not typed:
+        raise az.FriendlyError("Anh chưa gõ gì.")
+    if db.one("SELECT 1 FROM turns WHERE session_id=? AND q_idx=? AND status='dict'", (sid, q_idx)):
+        raise az.FriendlyError("Câu này đã kiểm tra rồi.")
+    ref = sess["items"][q_idx]
+    tid = db.exec_("INSERT INTO turns(session_id, q_idx, prompt, reference_text, recognized_text, status, claude, claude_status, created)"
+                   " VALUES (?,?,?,?,?,?,?,?,?)", (sid, q_idx, ref, ref, typed, "dict", db.js(dict_check(ref, typed)), "done", db.now()))
+    return JSONResponse(db.one("SELECT * FROM turns WHERE id=?", (tid,)))
+
+
+@handle
 async def followup(request: Request):
     d = await body_json(request)
     sess = db.one("SELECT * FROM sessions WHERE id=?", (int(d.get("session_id") or 0),))
@@ -463,13 +517,27 @@ def local_report(sess: dict, turns: list[dict]) -> dict:
         formula = "Điểm buổi = điểm tổng phát âm Azure trung bình các câu"
     formula += ". Mỗi câu lấy lần nói có điểm cao nhất"
     score = round(0.5 * a["pron"] + 0.5 * lang, 1) if lang is not None and a["pron"] is not None else a["pron"]
+    n_done = len(ok)
+    if sess["mode"] == "listen":  # mỗi câu = trung bình điểm chép chính tả và điểm nói lại
+        dic = {t["q_idx"]: t["claude"]["score"] for t in turns if t["status"] == "dict"}
+        pron = {t["q_idx"]: t["pron"] for t in ok}
+        per = [avg([dic.get(k), pron.get(k)]) for k in set(dic) | set(pron)]
+        a["dict"], score, n_done = avg(dic.values()), avg(per), len(per)
+        formula = "Mỗi câu = trung bình điểm chép chính tả (tỉ lệ từ gõ đúng) và điểm phát âm khi nói lại (lần cao nhất); điểm buổi = trung bình các câu"
     scored = sorted((t for t in ok if turn_score(t) is not None), key=turn_score)
     brief = lambda t: {"q_idx": t["q_idx"], "prompt": t["prompt"], "score": turn_score(t)}
     grammar = [f"{e.get('wrong')} → {e.get('right')}" for t in ok if t["claude_status"] == "done" for e in t["claude"].get("errors", [])]
+    # tốc độ đọc cả buổi: tổng số từ / tổng thời gian nói, thời gian mỗi câu suy từ số từ/phút Azure đo
+    nw = [(sum(1 for w in t["azure"]["words"] if w["error_type"] not in ("Omission", "Insertion")), (t["azure"].get("prosody_feedback") or {}).get("wpm"))
+          for t in ok if t.get("azure")]
+    mins = sum(n / w for n, w in nw if w)
     return {
-        "score": score, "formula": formula, "avg": a, "n_items": len(sess["items"] or []), "n_done": len(ok),
+        "score": score, "formula": formula, "avg": a, "n_items": len(sess["items"] or []), "n_done": n_done,
         "best": brief(scored[-1]) if scored else None, "worst": brief(scored[0]) if len(scored) > 1 else None,
         "pron_errors": phoneme_errors(ok), "grammar_local": grammar[:3],
+        "wpm": round(sum(n for n, w in nw if w) / mins) if mins else None,
+        "wb_words": [r["word"] for r in db.q("SELECT DISTINCT w.word FROM pron_word_events e JOIN pron_words w ON w.id=e.word_id"
+                                             " WHERE e.session_id=? AND e.kind='error' AND w.status<>'ignored' ORDER BY w.word", (sess["id"],))],
     }
 
 
@@ -932,6 +1000,8 @@ routes = [
     Route("/api/assess", assess, methods=["POST"]),
     Route("/api/questions", gen_questions, methods=["POST"]),
     Route("/api/followup", followup, methods=["POST"]),
+    Route("/api/gen-text", gen_text, methods=["POST"]),
+    Route("/api/dictation", dictation, methods=["POST"]),
     Route("/api/recording/{id:int}", recording),
     Route("/api/grammar", grammar_list),
     Route("/api/grammar/review", grammar_review, methods=["POST"]),

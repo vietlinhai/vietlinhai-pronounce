@@ -49,13 +49,12 @@ a { color: var(--cyan-strong) }
 .nav-item svg { flex: none }
 .nav-sub { margin: 0 0 var(--s2) 30px; border-left: 1px solid #1f3a63; padding-left: var(--s2) }
 .nav-sub .nav-item { font-size: 14px; padding: 6px 10px }
-.nav-soon { margin-left: auto; font-size: 10px; text-transform: uppercase; letter-spacing: .5px; background: #1f3a63; color: #8fb0d6; padding: 1px 6px; border-radius: var(--r-full) }
 .side-foot { padding: var(--s3) var(--s4) var(--s4); font-size: 12px; color: #8fb0d6; border-top: 1px solid #1a3154 }
 .side-foot .bar { margin: 4px 0 8px; background: #1a3154 }
 .collapse-btn { margin-left: auto; background: none; border: 0; color: #8fb0d6; cursor: pointer; padding: 6px; border-radius: var(--r-sm) }
 .collapse-btn:hover { background: var(--navy-2); color: #fff }
 body.side-min .side { width: var(--side-w-min) }
-body.side-min .brand, body.side-min .nav-label, body.side-min .nav-sub, body.side-min .nav-soon, body.side-min .side-foot-text { display: none }
+body.side-min .brand, body.side-min .nav-label, body.side-min .nav-sub, body.side-min .side-foot-text { display: none }
 body.side-min .side-head { flex-direction: column; padding: var(--s4) 0 var(--s2) }
 body.side-min .collapse-btn { margin: 0 }
 body.side-min .nav-item { justify-content: center; padding: 10px 0 }
@@ -120,6 +119,13 @@ button.chip { border: 1px solid transparent; cursor: pointer; font-family: inher
 button.chip:hover { border-color: var(--cyan) }
 a.chip { text-decoration: none; border: 1px solid transparent } a.chip:hover { border-color: var(--cyan) }
 button.chip.on, a.chip.on { background: var(--navy); color: #fff }
+#dictIn { flex: 1; font-size: var(--fs-lg) }
+/* Đọc to: cả đoạn văn, câu đang đọc có khung, bấm câu để chuyển */
+.passage { text-align: left; font-size: 18px; line-height: 2.1; max-width: 820px; margin: var(--s3) auto 0; max-height: 40vh; overflow: auto; border-top: 1px solid var(--line-2); padding-top: var(--s3) }
+.passage .sent { cursor: pointer; border-radius: 6px; padding: 2px 0 }
+.passage .sent:hover { background: var(--line-2) }
+.passage .sent.cur { outline: 2px solid var(--cyan); outline-offset: 2px }
+.passage .w { padding: 1px 3px }
 .q-text mark { background: var(--mid-bg); color: inherit; border-radius: 4px; padding: 0 3px }
 
 /* ---------- vòng điểm */
