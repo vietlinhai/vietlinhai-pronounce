@@ -600,7 +600,7 @@ const isListen = () => S.sess.mode === "listen";
 const viewedTurn = q => { const ts = S.turns[q] || []; return ts.find(t => t.id === S.view[q]) || ts[ts.length - 1] || null; };
 
 function loadSession(s) {
-  S.sess = { id: s.id, mode: s.mode, topic: s.topic || "", settings: s.settings || {}, report: s.report || null };
+  S.sess = { id: s.id, mode: s.mode, topic: s.topic || "", settings: s.settings || {}, report: s.report || null, grammar_top: s.grammar_top || [] };
   S.items = [...s.items]; S.planned = s.items; S.turns = {}; S.dict = {}; S.view = {}; S.followups = {}; S.phase = null;
   for (const t of s.turns || []) {
     if (t.status === "dict") S.dict[t.q_idx] = t;
@@ -623,7 +623,10 @@ async function openRun(id, sub) {
     try { loadSession(await api("/api/sessions/" + id)); }
     catch (e) { view().innerHTML = `<div class="page"><div class="alert error">${esc(e.message)}</div></div>`; return; }
   }
-  if (sub === "tong-ket") { leaveRun(); return renderSummary(); }
+  if (sub === "tong-ket") {
+    leaveRun();
+    return !S.sess.report && (Object.keys(S.turns).length || Object.keys(S.dict).length) ? finishSession(false) : renderSummary();
+  }
   if (!$("#runRoot")) renderRun();
   goTo(Math.max(0, (+sub || 1) - 1));
 }
@@ -976,13 +979,13 @@ function turnHtml(t, { retry = false, review = null } = {}) {
 }
 
 // ============================================================ tổng kết buổi
-async function finishSession() {
+async function finishSession(push = true) {
   if (Rec.active) Rec.cancel = true;
   Player.stop();
   try {
     const s = await api(`/api/sessions/${S.sess.id}/finish`, { method: "POST" });
-    S.sess.report = s.report;
-    setHash(`${runBase()}/tong-ket`, true);
+    S.sess.report = s.report; S.sess.grammar_top = s.grammar_top || [];
+    setHash(`${runBase()}/tong-ket`, push);
     renderSummary();
   } catch (e) { toast(e.message, "error"); }
 }
@@ -1001,7 +1004,7 @@ function renderSummary() {
   let rep;
   if (!r) rep = `<div class="card">${empty("flag", "Buổi này chưa tổng kết", "Bấm để tính điểm buổi và nhờ Claude viết nhận xét tổng thể.", `<button class="btn btn-primary" id="sumFinish">Tổng kết buổi này</button>`)}</div>`;
   else {
-    const a = r.avg, c = r.claude || {};
+    const a = r.avg, c = r.claude || {}, gt = s.grammar_top || [];
     const grammar = r.claude_status === "done" ? c.top_grammar : r.grammar_local;
     const claudePart = r.claude_status === "pending" ? `<div class="row mute"><span class="spin"></span> Claude đang viết nhận xét tổng thể...</div>`
       : r.claude_status === "done" ? `<div class="said"><h4>Nhận xét tổng thể (Claude)</h4><p style="margin:0">${esc(c.overall)}</p></div>
@@ -1014,7 +1017,10 @@ function renderSummary() {
           .filter(x => x[1] != null).map(x => subscore(...x)).join("")}</div></div>
         ${m.qa ? `<div><h4 style="margin-bottom:8px">Ngôn ngữ (Claude)</h4><div class="subscores">${subscore("Ngữ pháp", a.grammar)}${subscore("Từ vựng, độ tự nhiên", a.vocab)}${subscore("Nội dung", a.content)}</div></div>` : ""}</div>
       ${r.pron_errors.length ? `<div class="said"><h4>Lỗi phát âm lặp lại nhiều nhất</h4><ul class="tight">${r.pron_errors.map(p => `<li><b>/${esc(p.ipa)}/</b> sai ${p.count} lần, trong: ${p.words.map(esc).join(", ")}</li>`).join("")}</ul></div>` : ""}
-      ${m.qa && grammar && grammar.length ? `<div class="said"><h4>Lỗi ngữ pháp lặp lại nhiều nhất</h4><ul class="tight">${grammar.map(x => `<li>${esc(x)}</li>`).join("")}</ul></div>` : ""}
+      ${m.qa && (gt.length || grammar?.length) ? `<div class="said"><h4>Lỗi ngữ pháp lặp lại nhiều nhất</h4><ul class="tight">${gt.length
+        ? gt.map(g => `<li><a href="#/cau-truc/so/${g.id}" title="Mở thẻ cấu trúc trong sổ">${mono(g.pattern)}</a>${g.n > 1 ? ` <span class="chip">${g.n} lần</span>` : ""}:
+            <s class="c-bad">${esc(g.original)}</s> → <b>${esc(g.corrected)}</b></li>`).join("")
+        : grammar.map(x => `<li>${esc(x)}</li>`).join("")}</ul></div>` : ""}
       ${r.wb_words?.length ? `<div class="said"><h4>Từ đọc sai, đã tự ghi vào <a href="#/phat-am/so-tu">Sổ từ phát âm</a> (${r.wb_words.length})</h4>
         <div class="row">${r.wb_words.map(w => `<button class="chip" data-tts="${esc(w)}" data-speed="0.7" title="Bấm để nghe mẫu chậm">${esc(w)}</button>`).join("")}</div></div>` : ""}
       ${claudePart}</div>`;
@@ -1036,7 +1042,7 @@ function renderSummary() {
   if ($("#sumFinish")) $("#sumFinish").onclick = finishSession;
   if (r && r.claude_status === "pending") setTimeout(async () => {
     if ($("#sumRoot")?.dataset.id != s.id) return;
-    try { const n = await api("/api/sessions/" + s.id); if (S.sess?.id === s.id) S.sess.report = n.report; } catch {}
+    try { const n = await api("/api/sessions/" + s.id); if (S.sess?.id === s.id) { S.sess.report = n.report; S.sess.grammar_top = n.grammar_top || []; } } catch {}
     if ($("#sumRoot")?.dataset.id == s.id) renderSummary();
   }, 3000);
 }
@@ -1062,13 +1068,13 @@ async function renderGrammar() {
   const head = pageHead("Sổ cấu trúc câu", "Mỗi lần anh nói sai cấu trúc trong Phỏng vấn hoặc Giao tiếp, Claude tự ghi vào đây.",
     `<a class="btn btn-primary" href="#/cau-truc/on-tap">${ico("redo", 18)} Ôn tập${due ? ` (${due} đến hạn)` : ""}</a>`);
   if (!ps.length) {
-    view().innerHTML = `<div class="page">${head}<div class="card">${empty("blocks", "Sổ đang trống", "Luyện một buổi Phỏng vấn hoặc Giao tiếp. Lỗi cấu trúc câu Claude tìm thấy sẽ tự ghi vào đây.",
+    view().innerHTML = `<div class="page">${head}<div id="gBackfill"></div><div class="card">${empty("blocks", "Sổ đang trống", "Luyện một buổi Phỏng vấn hoặc Giao tiếp. Lỗi cấu trúc câu Claude tìm thấy sẽ tự ghi vào đây.",
       `<a class="btn btn-primary" href="#/phong-van">Luyện phỏng vấn</a>`)}</div></div>`;
-    return;
+    return drawBackfill();
   }
   const uniq = f => Object.fromEntries([...new Set(ps.flatMap(f))].filter(Boolean).sort().map(x => [x, x]));
   const sel = (k, label, o) => `<label class="field">${label}<select id="g-${k}">${opts(o, G[k])}</select></label>`;
-  view().innerHTML = `<div class="page">${head}
+  view().innerHTML = `<div class="page">${head}<div id="gBackfill"></div>
     <div class="card"><div class="alert info" style="margin-top:0"><b>Cần ôn hôm nay: ${due} cấu trúc</b> · tổng ${ps.length} cấu trúc, ${ps.filter(p => p.status === "known").length} đã thuộc.</div>
       <div class="form-grid" style="grid-template-columns:repeat(auto-fill,minmax(170px,1fr))">
         <label class="field">Tìm<input id="g-q" placeholder="Công thức, câu sai, câu đúng..." value="${esc(G.q)}"></label>
@@ -1109,6 +1115,36 @@ async function renderGrammar() {
   };
   $$("#view select, #view input").forEach(el => el.oninput = draw);
   draw();
+  drawBackfill();
+}
+// Câu trả lời cũ (chấm trước khi có sổ) chưa phân tích lỗi cấu trúc: anh bấm mới chạy, Claude phân tích lại chạy nền.
+let bfWatching = false;
+async function drawBackfill() {
+  let b;
+  try { b = await api("/api/grammar/backfill"); } catch { return; }
+  const box = $("#gBackfill");
+  if (!box) return;
+  if (b.running) {
+    bfWatching = true;
+    box.innerHTML = `<div class="card"><div class="card-title">${ico("sparkle")}<h3>Đang nạp câu trả lời cũ vào sổ</h3><span class="chip">${b.done}/${b.total}</span></div>
+      ${bar(b.done, b.total)}<p class="mute small" style="margin:8px 0 0">Claude phân tích lại từng câu (tối đa 2 câu cùng lúc), mỗi lỗi ghi đúng ngày và chủ đề lúc anh nói. Anh cứ dùng app bình thường.
+      ${b.failed ? ` ${b.failed} câu lỗi, lần bấm sau sẽ thử lại.` : ""}</p></div>`;
+    setTimeout(drawBackfill, 2500);
+    return;
+  }
+  if (bfWatching) {  // vừa nạp xong: vẽ lại sổ với các cấu trúc mới
+    bfWatching = false;
+    toast(`Đã nạp xong ${b.done - b.failed}/${b.total} câu trả lời cũ vào sổ.`);
+    return renderGrammar();
+  }
+  box.innerHTML = b.pending ? `<div class="card"><div class="card-title">${ico("clock")}<h3>Có ${b.pending} câu trả lời cũ chưa đưa vào sổ</h3></div>
+    <p class="mute" style="margin:0 0 12px">Các câu này được chấm trước khi có Sổ cấu trúc câu nên lỗi cấu trúc chưa được ghi. Bấm để Claude phân tích lại từng câu
+      (tốn lượt gói Max, khoảng 10 giây mỗi câu) rồi ghi vào sổ với ngày giờ gốc.</p>
+    <button class="btn btn-primary" id="gBfStart">${ico("sparkle", 18)} Nạp vào sổ</button></div>` : "";
+  if ($("#gBfStart")) $("#gBfStart").onclick = async () => {
+    try { await api("/api/grammar/backfill", { method: "POST" }); } catch (e) { return toast(e.message, "error"); }
+    drawBackfill();
+  };
 }
 
 async function renderPattern(id) {

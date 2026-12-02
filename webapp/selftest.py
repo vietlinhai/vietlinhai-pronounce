@@ -164,6 +164,41 @@ def listen_read_check(c):
     finally:
         drop_test_session(sid, since)
 
+# Nạp lượt cũ vào sổ: lượt chấm theo schema cũ (errors/corrected) được phân tích lại (Claude giả lập, không gọi thật),
+# lỗi ghi đúng ngày giờ và chủ đề gốc, điểm cũ giữ nguyên, chạy lại không nhân đôi, tổng kết buổi có link tới thẻ.
+import asyncio
+_bs = webapp.db.exec_("INSERT INTO sessions(started, mode, settings, items) VALUES (?,?,?,?)",
+                      ("2026-01-05T09:00:00", "free", webapp.db.js({"topic": "ai"}), webapp.db.js(["Q?"])))
+_bt = webapp.db.exec_("INSERT INTO turns(session_id, q_idx, prompt, recognized_text, azure, status, claude, claude_status, created) VALUES (?,?,?,?,?,?,?,?,?)",
+                      (_bs, 0, "Q?", "I has it", webapp.db.js({"words": []}), "ok", webapp.db.js(
+                          {"grammar": 50, "vocab": 60, "content": 70, "errors": [{"wrong": "I has", "right": "I have", "note": ""}], "corrected": "I have it."}),
+                       "done", "2026-01-05T09:01:00"))
+_real_eval = webapp.cc.eval_turn
+
+
+async def _fake_eval(question, answer, bad, known):
+    return {"mistakes": [{"original": "I has", "corrected": "I have", "pattern": "I + have", "pattern_key": "selftest-bf", "category": "khác",
+                          "explanation_vi": "", "examples": [], "severity": "vừa"}]}
+
+
+webapp.cc.eval_turn = _fake_eval
+try:
+    assert _bt in [r["id"] for r in webapp.db.q(webapp.BACKFILL_SQL)]
+    for _ in range(2):
+        asyncio.run(webapp.backfill_turn(_bt))
+    _ms = webapp.db.q("SELECT m.created, m.topic, p.created AS pc FROM grammar_mistakes m JOIN grammar_patterns p ON p.id=m.pattern_id"
+                      " WHERE p.pattern_key='selftest-bf'")
+    assert _ms == [{"created": "2026-01-05T09:01:00", "topic": "AI và công nghệ", "pc": "2026-01-05T09:01:00"}], _ms
+    _c = webapp.db.one("SELECT claude FROM turns WHERE id=?", (_bt,))["claude"]
+    assert _c["grammar"] == 50 and _c["errors"] and _c["n_saved"] == 1, _c
+    assert _bt not in [r["id"] for r in webapp.db.q(webapp.BACKFILL_SQL)]
+    _top = webapp.session_full(_bs)["grammar_top"]
+    assert _top[0]["pattern"] == "I + have" and _top[0]["original"] == "I has" and _top[0]["n"] == 1, _top
+finally:
+    webapp.cc.eval_turn = _real_eval
+    webapp.db.exec_("DELETE FROM sessions WHERE id=?", (_bs,))
+    webapp.db.exec_("DELETE FROM grammar_patterns WHERE pattern_key='selftest-bf'")
+
 # Tiến độ: chuỗi dài nhất, ranh giới tuần/tháng, đếm lượt vừa lên Thuộc đúng một lần.
 assert webapp.longest_streak(["2026-01-01", "2026-01-02", "2026-01-04", "2026-01-05", "2026-01-06"]) == 3
 assert webapp.period("week", dt.date(2026, 12, 6)) == (dt.date(2026, 11, 30), dt.date(2026, 12, 7), dt.date(2026, 11, 23))
@@ -180,7 +215,7 @@ finally:
     webapp.db.exec_("DELETE FROM sessions WHERE id=?", (_rs,))
 
 c = TestClient(webapp.app)
-for _p in ("/api/progress", "/api/progress/day?date=2026-01-01", "/api/progress/range?kind=week&date=2026-01-01", "/api/progress/range?kind=month"):
+for _p in ("/api/progress", "/api/progress/day?date=2026-01-01", "/api/progress/range?kind=week&date=2026-01-01", "/api/progress/range?kind=month", "/api/grammar/backfill"):
     assert c.get(_p).status_code == 200, _p
 assert c.get("/").status_code == 200
 assert c.get("/static/app.js").status_code == 200 and c.get("/static/app.css").status_code == 200

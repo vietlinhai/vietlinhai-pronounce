@@ -159,6 +159,11 @@ def session_full(sid: int) -> dict | None:
     s = db.one("SELECT * FROM sessions WHERE id=?", (sid,))
     if s:
         s["turns"] = db.q("SELECT * FROM turns WHERE session_id=? ORDER BY id", (sid,))
+        # lỗi cấu trúc của buổi theo Sổ cấu trúc câu, mắc nhiều nhất trước (tổng kết gắn link tới thẻ)
+        # SQLite: có đúng một MAX() thì cột original, corrected lấy từ dòng lỗi mới nhất
+        s["grammar_top"] = db.q("SELECT p.id, p.pattern, COUNT(*) AS n, m.original, m.corrected, MAX(m.id) AS last"
+                                " FROM grammar_mistakes m JOIN grammar_patterns p ON p.id=m.pattern_id WHERE m.session_id=?"
+                                " GROUP BY p.id ORDER BY n DESC, last DESC LIMIT 3", (sid,))
     return s
 
 
@@ -275,16 +280,18 @@ def record_mistakes(t: dict, mistakes: list[dict]) -> int:
     touched = set(old)
     for m in mistakes:
         p = db.one("SELECT * FROM grammar_patterns WHERE pattern_key=?", (m["pattern_key"],))
-        if not p:
+        if not p:  # ngày tạo = ngày của lượt nói (nạp lượt cũ thì giữ ngày gốc)
             pid = db.exec_("INSERT INTO grammar_patterns(pattern_key, pattern, category, explanation_vi, examples, severity, due, created)"
                            " VALUES (?,?,?,?,?,?,?,?)", (m["pattern_key"], m["pattern"], m["category"], m["explanation_vi"],
-                                                         db.js(m["examples"]), m["severity"], today, db.now()))
+                                                         db.js(m["examples"]), m["severity"], today, t["created"]))
         else:
             pid = p["id"]
             sev = min(p["severity"] or "nhẹ", m["severity"], key=SEV_RANK.get)
-            # nói sai lại: Thuộc -> Đang học, mọi cấu trúc về lại đầu lịch và ôn ngay hôm nay
-            db.exec_("UPDATE grammar_patterns SET severity=?, streak=0, due=?, status=CASE WHEN status='known' THEN 'learning' ELSE status END"
-                     " WHERE id=?", (sev, today, pid))
+            db.exec_("UPDATE grammar_patterns SET severity=? WHERE id=?", (sev, pid))
+            if t["created"][:10] >= (p["last_pass_day"] or ""):  # lỗi cũ nạp lại, xảy ra trước lần ôn đạt gần nhất, không làm tụt lịch
+                # nói sai lại: Thuộc -> Đang học, mọi cấu trúc về lại đầu lịch và ôn ngay hôm nay
+                db.exec_("UPDATE grammar_patterns SET streak=0, due=?, status=CASE WHEN status='known' THEN 'learning' ELSE status END"
+                         " WHERE id=?", (today, pid))
         db.exec_("INSERT INTO grammar_mistakes(pattern_id, turn_id, session_id, original, corrected, severity, prompt, topic, created)"
                  " VALUES (?,?,?,?,?,?,?,?,?)", (pid, t["id"], t["session_id"], m["original"], m["corrected"], m["severity"],
                                                  t["prompt"], topic, t["created"]))
@@ -320,6 +327,49 @@ def review_result(t: dict, it: dict, structure_ok: bool, extra: dict) -> dict:
                  (nx["streak"], nx["status"], nx["due"], nx["last_pass_day"], p["id"]))
         res["srs"] = nx
     return res
+
+
+# Nạp lượt cũ vào sổ: lượt hỏi đáp chấm trước khi có sổ (schema cũ chỉ có errors/corrected) hoặc Claude lỗi, chưa có khoá "mistakes".
+BACKFILL_SQL = ("SELECT t.id FROM turns t JOIN sessions s ON s.id=t.session_id WHERE s.mode IN ('script','free') AND t.status='ok'"
+                " AND t.claude_status<>'pending' AND TRIM(COALESCE(t.recognized_text,''))<>''"
+                " AND json_extract(COALESCE(t.claude,'{}'), '$.mistakes') IS NULL ORDER BY t.id")
+BF = {"running": False, "done": 0, "failed": 0, "total": 0}
+
+
+async def backfill_turn(tid: int) -> int:
+    """Phân tích lại một lượt bằng đúng prompt mới rồi ghi vào sổ với ngày giờ, chủ đề gốc.
+    Giữ nguyên điểm và nhận xét cũ, chỉ thêm khoá mistakes (đánh dấu đã nạp)."""
+    t = db.one("SELECT t.*, s.mode, s.settings FROM turns t JOIN sessions s ON s.id=t.session_id WHERE t.id=?", (tid,))
+    known = db.q("SELECT pattern_key, pattern FROM grammar_patterns ORDER BY last_mistake DESC LIMIT 150")
+    res = await cc.eval_turn(t["prompt"], t["recognized_text"], bad_words((t["azure"] or {}).get("words", [])), known)
+    n = record_mistakes(t, res["mistakes"])
+    old = t["claude"] if isinstance(t["claude"], dict) else {}
+    db.exec_("UPDATE turns SET claude=? WHERE id=?", (db.js({**old, "mistakes": res["mistakes"], "n_saved": n, "backfilled": db.now()}), tid))
+    return n
+
+
+async def backfill_all(ids: list[int]) -> None:
+    """Chạy nền; cc.ask_json đã giới hạn 2 lệnh claude cùng lúc. Lượt lỗi thì bỏ qua, lần bấm sau thử lại."""
+    async def one(tid):
+        try:
+            await backfill_turn(tid)
+        except Exception:
+            BF["failed"] += 1
+        BF["done"] += 1
+    try:
+        await asyncio.gather(*(one(i) for i in ids))
+    finally:
+        BF["running"] = False
+
+
+async def grammar_backfill(request: Request):
+    """GET: số lượt cũ chưa nạp + tiến độ. POST: bắt đầu nạp (không tự chạy lúc khởi động để khỏi tốn hạn mức gói Max)."""
+    if request.method == "POST" and not BF["running"]:
+        ids = [r["id"] for r in db.q(BACKFILL_SQL)]
+        if ids:
+            BF.update(running=True, done=0, failed=0, total=len(ids))
+            spawn(backfill_all(ids))
+    return JSONResponse({**BF, "pending": len(db.q(BACKFILL_SQL))})
 
 
 async def grammar_list(_r):
@@ -1005,6 +1055,7 @@ routes = [
     Route("/api/recording/{id:int}", recording),
     Route("/api/grammar", grammar_list),
     Route("/api/grammar/review", grammar_review, methods=["POST"]),
+    Route("/api/grammar/backfill", grammar_backfill, methods=["GET", "POST"]),
     Route("/static/{name}", static),
 ]
 app = Starlette(routes=routes)
