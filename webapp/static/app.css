@@ -288,6 +288,26 @@ body.side-min .dock { left: var(--side-w-min) }
 .hm-0 { fill: var(--line-2) } .hm-1 { fill: color-mix(in srgb, var(--cyan) 30%, var(--surface)) } .hm-2 { fill: color-mix(in srgb, var(--cyan) 65%, var(--surface)) }
 .hm-3 { fill: var(--primary) } .hm-4 { fill: var(--navy-3) }
 .hm.sel { stroke: var(--navy); stroke-width: 2 }
+/* Lịch luyện tập dạng lịch tháng (màn Tiến độ) */
+.cal-sum { margin: 0 0 12px; color: var(--ink-2) }
+.cal { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px }
+.cal-wd { font-size: 13px; font-weight: 600; color: var(--mute); text-align: center; padding-bottom: 2px }
+.cal-cell { position: relative; min-height: 78px; border-radius: 10px; padding: 6px 8px; display: flex; flex-direction: column; gap: 2px;
+  border: 2px solid transparent; cursor: pointer; transition: border-color .15s }
+.cal-cell:hover { border-color: var(--ink-2) }
+.cal-cell.out { background: none; cursor: default; border: 0 }
+.cal-cell.future { opacity: .45; cursor: default } .cal-cell.future:hover { border-color: transparent }
+.cal-cell.sel { border-color: var(--navy) }
+.cal-cell.today .cal-d { background: var(--navy); color: #fff; border-radius: 999px; padding: 0 7px }
+.cal-d { align-self: flex-start; font-size: 13px; font-weight: 600; color: var(--ink-2) }
+.cal-min { font-size: 20px; line-height: 1.1; color: var(--ink) } .cal-min small { font-size: 12px; font-weight: 500; color: var(--ink-2) }
+.cal-sc { font-size: 12px; font-weight: 600 }
+.cal-key { display: inline-block; width: 14px; height: 14px; border-radius: 4px }
+.hm-bg-0 { background: var(--line-2) } .hm-bg-1 { background: color-mix(in srgb, var(--cyan) 18%, var(--surface)) }
+.hm-bg-2 { background: color-mix(in srgb, var(--cyan) 35%, var(--surface)) } .hm-bg-3 { background: color-mix(in srgb, var(--cyan) 55%, var(--surface)) }
+.hm-bg-4 { background: color-mix(in srgb, var(--cyan) 75%, var(--surface)) }
+.cal-cell.hm-bg-4 .cal-sc span, .cal-cell.hm-bg-3 .cal-sc span { filter: brightness(.8) }
+@media (max-width: 640px) { .cal-cell { min-height: 56px; padding: 4px } .cal-min { font-size: 15px } .cal-sc { display: none } }
 .legend svg { vertical-align: -2px }
 
 /* ---------- màn Tiến độ */
