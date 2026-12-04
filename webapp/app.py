@@ -198,6 +198,7 @@ async def assess(request: Request):
     if not sess:
         raise az.FriendlyError("Không thấy buổi luyện.")
     review = sess["mode"] == "review"
+    fix = fix_source(sid, q_idx, form.get("fix_of"))  # nói lại câu đã sửa: chấm Azure theo câu mẫu, không gọi Claude
     wb = (sess["settings"] or {}).get("wb")  # buổi luyện Sổ từ phát âm
     if (review or wb) and not 0 <= q_idx < len(sess["settings"]["review" if review else "wb"]):
         raise az.FriendlyError("Không thấy câu này trong buổi.")
@@ -208,7 +209,7 @@ async def assess(request: Request):
         raise az.FriendlyError("Bản ghi quá dài (tối đa khoảng 10 phút).")
     _check_wav(data)
     prompt = str(form.get("prompt") or "")[:5000]
-    ref = item["ref"] if review else wb[q_idx]["text"] if wb else str(form.get("reference_text") or "")[:5000]  # bài ôn, sổ từ: câu mẫu lấy từ server
+    ref = fix["claude"]["corrected"] if fix else item["ref"] if review else wb[q_idx]["text"] if wb else str(form.get("reference_text") or "")[:5000]  # bài ôn, sổ từ, câu đã sửa: câu mẫu lấy từ server
     day = REC_ROOT / dt.date.today().isoformat()
     day.mkdir(parents=True, exist_ok=True)
     wav = day / f"web-{dt.datetime.now():%H%M%S}-s{sid}-q{q_idx}.wav"
@@ -218,7 +219,7 @@ async def assess(request: Request):
     s = res["sentence"]
     short = not ref and len(res["recognized_text"].split()) < (MIN_REVIEW_WORDS if review else MIN_WORDS)
     status = "too_short" if short else "ok"
-    want_claude = (sess["mode"] in QA_MODES or (review and not ref)) and not short
+    want_claude = (sess["mode"] in QA_MODES or (review and not ref)) and not short and not fix
     tid = db.exec_(
         "INSERT INTO turns(session_id, q_idx, prompt, reference_text, recognized_text, azure, pron, accuracy, fluency,"
         " prosody, completeness, status, claude_status, wav, created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -234,14 +235,71 @@ async def assess(request: Request):
         db.exec_("UPDATE turns SET claude=?, claude_status='done' WHERE id=?",
                  (db.js(review_result(t, item, ok, {"corrected": ref})), tid))
     t = db.one("SELECT * FROM turns WHERE id=?", (tid,))
-    if wb:
+    if fix:  # câu mẫu đã đúng ngữ pháp nên ngữ pháp mặc định 100; chỉ chấm phát âm, trôi chảy, đầy đủ
+        db.exec_("UPDATE turns SET claude=?, claude_status='done' WHERE id=?", (db.js(fix_result(fix, t)), tid))
+    elif wb:
         db.exec_("UPDATE turns SET claude=?, claude_status='done' WHERE id=?", (db.js(wb_practice(t, wb[q_idx])), tid))
     elif record_word_errors(t):
         spawn(lookup_words())
     return JSONResponse(db.one("SELECT * FROM turns WHERE id=?", (tid,)))
 
 
+# ---------------------------------------------------------------- nói lại câu đã sửa (không gọi Claude)
+def is_fix(t: dict) -> bool:
+    return bool((t.get("claude") or {}).get("fix_of"))
+
+
+def fix_source(sid: int, q_idx: int, raw) -> dict | None:
+    """Lượt Claude đã chấm mà anh bấm "Nói lại câu đã sửa"; câu mẫu lấy từ lượt này ở server, không tin chữ client gửi."""
+    if not raw:
+        return None
+    src = db.one("SELECT * FROM turns WHERE id=? AND session_id=? AND q_idx=?", (int(raw) if str(raw).isdigit() else 0, sid, q_idx))
+    c = (src or {}).get("claude") or {}
+    if not src or src["claude_status"] != "done" or not c.get("mistakes") or is_fix(src) or not str(c.get("corrected") or "").strip():
+        raise az.FriendlyError("Lượt này không có câu đã sửa để nói lại.")
+    return src
+
+
+def fix_result(src: dict, t: dict) -> dict:
+    a = t["azure"]["sentence"]
+    return {"fix_of": src["id"], "grammar": 100, "corrected": src["claude"]["corrected"], "pron": t["pron"], "fluency": a["fluency"],
+            "completeness": a["completeness"], "prev_pron": src["pron"]}
+
+
 # ---------------------------------------------------------------- Claude chạy nền
+def low_conf_words(words: list[dict]) -> list[str]:
+    """Từ Azure chép mà nghi nghe nhầm: độ tin cậy dưới 0.6 (nếu Azure trả) hoặc độ chính xác phát âm dưới 50."""
+    out = []
+    for w in words:
+        if w.get("error_type") in ("Omission", "Insertion") or not w.get("word"):
+            continue
+        conf, acc = w.get("confidence"), w.get("accuracy")
+        if (conf is not None and conf < 0.6) or (acc is not None and acc < 50):
+            out.append(w["word"])
+    return out[:12]
+
+
+def prev_attempt(t: dict) -> dict | None:
+    """Lần nói trước đã được Claude chấm (kiểu mới, có danh sách lỗi) của đúng câu hỏi này, để chấm lần nói lại."""
+    for p in db.q("SELECT id, recognized_text, claude, claude_status FROM turns WHERE session_id=? AND q_idx=? AND id<? AND status='ok'"
+                  " AND claude_status='done' ORDER BY id DESC", (t["session_id"], t["q_idx"], t["id"])):
+        c = p["claude"] or {}
+        if not is_fix(p) and isinstance(c.get("mistakes"), list) and c.get("corrected"):
+            return {"id": p["id"], "answer": p["recognized_text"], "corrected": c["corrected"], "mistakes": c["mistakes"],
+                    "scores": {k: c.get(k) for k in ("grammar", "vocab", "content")}}
+    return None
+
+
+def compare_with_prev(prev: dict, res: dict) -> dict:
+    """So lỗi lần này với lần trước bằng code: cùng pattern_key hoặc cùng đoạn sai thì là còn lỗi, không thì đã sửa được."""
+    norm = lambda m: (m.get("pattern_key"), " ".join(cc.norm_words(m.get("original", ""))))
+    still = lambda m, ms: any(m.get("pattern_key") == x.get("pattern_key") or norm(m)[1] == norm(x)[1] for x in ms)
+    old, new = prev["mistakes"], res["mistakes"]
+    return {"prev_turn": prev["id"], "prev": prev["scores"], "similarity": res.get("similarity"),
+            "fixed": [m["original"] for m in old if not still(m, new)], "remaining": [m["original"] for m in old if still(m, new)],
+            "new": [m["original"] for m in new if not still(m, old)]}
+
+
 def bad_words(words: list[dict], n: int = 6) -> list[dict]:
     ws = [w for w in words if w.get("accuracy") is not None and w["accuracy"] < 80 and w["error_type"] not in ("Omission", "Insertion")]
     return sorted(ws, key=lambda w: w["accuracy"])[:n]
@@ -256,7 +314,10 @@ async def claude_turn(tid: int) -> None:
             res = review_result(t, it, res["correct"], res)
         else:
             known = db.q("SELECT pattern_key, pattern FROM grammar_patterns ORDER BY last_mistake DESC LIMIT 150")
-            res = await cc.eval_turn(t["prompt"], t["recognized_text"], bad_words(t["azure"]["words"]), known)
+            prev = prev_attempt(t)
+            res = await cc.eval_turn(t["prompt"], t["recognized_text"], bad_words(t["azure"]["words"]), known, prev, low_conf_words(t["azure"]["words"]))
+            if prev and res.get("similarity") is not None:
+                res["compare"] = compare_with_prev(prev, res)
             res["n_saved"] = record_mistakes(t, res["mistakes"])
         db.exec_("UPDATE turns SET claude=?, claude_status='done' WHERE id=?", (db.js(res), tid))
     except Exception as e:  # Claude lỗi gì cũng chỉ ảnh hưởng phần nhận xét, điểm Azure vẫn giữ
@@ -332,7 +393,7 @@ def review_result(t: dict, it: dict, structure_ok: bool, extra: dict) -> dict:
 # Nạp lượt cũ vào sổ: lượt hỏi đáp chấm trước khi có sổ (schema cũ chỉ có errors/corrected) hoặc Claude lỗi, chưa có khoá "mistakes".
 BACKFILL_SQL = ("SELECT t.id FROM turns t JOIN sessions s ON s.id=t.session_id WHERE s.mode IN ('script','free') AND t.status='ok'"
                 " AND t.claude_status<>'pending' AND TRIM(COALESCE(t.recognized_text,''))<>''"
-                " AND json_extract(COALESCE(t.claude,'{}'), '$.mistakes') IS NULL ORDER BY t.id")
+                " AND json_extract(COALESCE(t.claude,'{}'), '$.mistakes') IS NULL AND json_extract(COALESCE(t.claude,'{}'), '$.fix_of') IS NULL ORDER BY t.id")
 BF = {"running": False, "done": 0, "failed": 0, "total": 0}
 
 
@@ -370,6 +431,52 @@ async def grammar_backfill(request: Request):
             BF.update(running=True, done=0, failed=0, total=len(ids))
             spawn(backfill_all(ids))
     return JSONResponse({**BF, "pending": len(db.q(BACKFILL_SQL))})
+
+
+def rescore_grammar(apply: bool) -> dict:
+    """Điểm ngữ pháp các lượt cũ tính lại bằng công thức mới từ `mistakes` đã lưu (không gọi Claude).
+    Lượt chấm trước khi có Sổ cấu trúc chỉ có `errors` (không có mức nặng/vừa/nhẹ): coi mỗi lỗi là "vừa".
+    shortcut: lỗi cũ có thể lẫn gợi ý diễn đạt (Claude cũ chưa tách), nên điểm tính lại của lượt đó có thể thấp hơn thực tế; chấm lại lượt để chính xác.
+    apply=False chỉ đếm."""
+    changed, legacy, sessions = 0, 0, set()
+    for t in db.q("SELECT id, session_id, claude FROM turns WHERE claude_status='done' AND claude IS NOT NULL"):
+        c = t["claude"]
+        if not isinstance(c, dict) or "vocab" not in c or "grammar" not in c or c.get("fix_of"):
+            continue
+        old_style = not isinstance(c.get("mistakes"), list)
+        legacy += old_style
+        new = cc.grammar_score(c.get("errors") or [] if old_style else c["mistakes"])  # errors không có severity -> mặc định "vừa"
+        if c["grammar"] == new and c.get("grammar_by_code"):
+            continue
+        changed += 1
+        sessions.add(t["session_id"])
+        if apply:
+            c.setdefault("grammar_old", c["grammar"])
+            c["grammar"], c["grammar_by_code"] = new, True
+            db.exec_("UPDATE turns SET claude=? WHERE id=?", (db.js(c), t["id"]))
+    n_sessions = 0
+    for sid in sessions if apply else ():
+        s = session_full(sid)
+        if s and s["report"] and s["report"].get("score") is not None:  # buổi đã tổng kết: tính lại điểm buổi, giữ nhận xét của Claude
+            db.exec_("UPDATE sessions SET report=? WHERE id=?", (db.js({**s["report"], **local_report(s, s["turns"])}), sid))
+            n_sessions += 1
+    return {"changed": changed, "legacy": legacy, "sessions": n_sessions}
+
+
+async def grammar_rescore(request: Request):
+    return JSONResponse(rescore_grammar(request.method == "POST"))
+
+
+async def scales(_r):
+    return JSONResponse(cc.SCALES)
+
+
+@handle
+async def phrases(request: Request):
+    """Danh sách cụm từ gợi ý cho Azure (tên riêng, thuật ngữ). PUT {"text": "mỗi dòng một cụm"} lưu danh sách của anh."""
+    if request.method == "PUT":
+        az.save_custom_phrases(str((await body_json(request)).get("text") or ""))
+    return JSONResponse({"custom": az.custom_phrases(), "defaults": az.DEFAULT_PHRASES, "profile": az.profile_phrases()})
 
 
 async def grammar_list(_r):
@@ -423,9 +530,9 @@ async def grammar_review(request: Request):
 @handle
 async def turn_retry(request: Request):
     tid = int(request.path_params["id"])
-    t = db.one("SELECT t.status, s.mode, s.settings, t.q_idx FROM turns t JOIN sessions s ON s.id=t.session_id WHERE t.id=?", (tid,))
-    if t and t["mode"] == "review" and t["settings"]["review"][t["q_idx"]]["kind"] == "a":
-        t = None  # bài nói lại câu đúng chỉ chấm bằng Azure
+    t = db.one("SELECT t.status, t.claude, s.mode, s.settings, t.q_idx FROM turns t JOIN sessions s ON s.id=t.session_id WHERE t.id=?", (tid,))
+    if t and (is_fix(t) or t["mode"] == "review" and t["settings"]["review"][t["q_idx"]]["kind"] == "a"):
+        t = None  # bài nói lại câu đúng, nói lại câu đã sửa: chỉ chấm bằng Azure
     if not t or t["status"] != "ok" or t["mode"] not in (*QA_MODES, "review"):
         raise az.FriendlyError("Lượt này không cần Claude chấm.")
     db.exec_("UPDATE turns SET claude_status='pending', claude=NULL WHERE id=?", (tid,))
@@ -521,9 +628,12 @@ def avg(xs) -> float | None:
 
 
 def final_turns(turns: list[dict]) -> list[dict]:
-    """Mỗi câu lấy lượt hợp lệ có điểm cao nhất (bằng điểm thì lấy lần sau); chưa có lượt hợp lệ thì lấy lượt cuối."""
+    """Mỗi câu lấy lượt hợp lệ có điểm cao nhất (bằng điểm thì lấy lần sau); chưa có lượt hợp lệ thì lấy lượt cuối.
+    Lượt nói lại câu đã sửa (đọc theo câu mẫu) không tính điểm buổi."""
     by: dict[int, dict] = {}
     for t in turns:
+        if is_fix(t):
+            continue
         cur = by.get(t["q_idx"])
         if cur is None or cur["status"] != "ok" or (t["status"] == "ok" and (turn_score(t) or 0) >= (turn_score(cur) or 0)):
             by[t["q_idx"]] = t
@@ -532,7 +642,7 @@ def final_turns(turns: list[dict]) -> list[dict]:
 
 def lang_score(t: dict) -> float | None:
     c = t.get("claude") or {}
-    return avg([c.get(k) for k in ("grammar", "vocab", "content")]) if t["claude_status"] == "done" else None
+    return avg([c.get(k) for k in ("grammar", "vocab", "content")]) if t["claude_status"] == "done" and not is_fix(t) else None
 
 
 def turn_score(t: dict) -> float | None:
@@ -1056,6 +1166,9 @@ routes = [
     Route("/api/grammar", grammar_list),
     Route("/api/grammar/review", grammar_review, methods=["POST"]),
     Route("/api/grammar/backfill", grammar_backfill, methods=["GET", "POST"]),
+    Route("/api/grammar/rescore", grammar_rescore, methods=["GET", "POST"]),
+    Route("/api/scales", scales),
+    Route("/api/phrases", phrases, methods=["GET", "PUT"]),
     Route("/static/{name}", static),
 ]
 app = Starlette(routes=routes)

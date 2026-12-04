@@ -31,6 +31,69 @@ VOICES = [
 VOICE_IDS = {v["voice"] for v in VOICES}
 
 
+# Tên riêng, thuật ngữ anh Linh hay nói. Nói tự do mà không có danh sách này thì Azure hay chép "Claude" thành "Cloud",
+# "n8n" thành "end it end", "VNPT" thành "The Empty". Anh sửa thêm trong Cài đặt (data/phrases.txt, mỗi dòng một cụm).
+DEFAULT_PHRASES = ["Claude", "Claude Code", "ChatGPT", "Gemini", "n8n", "VNPT", "VietlinhAI", "Hanoi", "Azure", "Upwork", "freelancer",
+                   "AI automation", "vibe coding", "Company OS", "Anthropic", "OpenAI", "MCP", "TikTok", "Remotion", "WooCommerce"]
+PHRASES_FILE = ROOT / "data" / "phrases.txt"
+PROFILE_FILE = ROOT / "ho-so.md"
+MAX_PHRASES = 120
+
+
+def _clean_phrases(items) -> list[str]:
+    out, seen = [], set()
+    for x in items:
+        x = re.sub(r"\s+", " ", str(x)).strip(" ,;-")
+        if 2 <= len(x) <= 40 and x.lower() not in seen:
+            seen.add(x.lower())
+            out.append(x)
+    return out
+
+
+def custom_phrases() -> list[str]:
+    try:
+        return _clean_phrases(PHRASES_FILE.read_text(encoding="utf-8").splitlines())
+    except OSError:
+        return []
+
+
+def save_custom_phrases(text: str) -> list[str]:
+    items = _clean_phrases(re.split(r"[\n,]", text))[:MAX_PHRASES]
+    PHRASES_FILE.parent.mkdir(exist_ok=True)
+    PHRASES_FILE.write_text("\n".join(items), encoding="utf-8")
+    return items
+
+
+def profile_phrases() -> list[str]:
+    """Tên riêng trong ho-so.md: chữ có hoa giữa chữ hoặc có số (VietlinhAI, n8n), viết tắt (VNPT), và chữ hoa đứng sau một chữ thường (in Hanoi);
+    chữ hoa liền nhau ghép thành một cụm (Tri Khoi Group).
+    shortcut: đoán bằng quy tắc chữ hoa, có thể lẫn vài từ thường; cần chính xác hơn thì ghi tay vào danh sách của anh."""
+    try:
+        text = PROFILE_FILE.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    found = []
+    for line in text.splitlines():
+        toks = re.findall(r"[A-Za-z][A-Za-z0-9']*|[^A-Za-z\s]", line)
+        i = 0
+        while i < len(toks):
+            t = toks[i]
+            odd = bool(re.search(r"[a-z][A-Z]|\d|^[A-Z]{2,}$", t)) and t[0].isalpha()
+            cap = t[0].isupper() and i > 0 and toks[i - 1][0].islower() and len(t) > 2
+            if odd or cap:
+                j = i
+                while j + 1 < len(toks) and toks[j + 1][0].isupper() and j - i < 3 and toks[j + 1][0].isalpha():
+                    j += 1
+                found.append(" ".join(toks[i:j + 1]))
+                i = j
+            i += 1
+    return _clean_phrases(found)
+
+
+def all_phrases() -> list[str]:
+    return _clean_phrases(DEFAULT_PHRASES + custom_phrases() + profile_phrases())[:MAX_PHRASES + 60]
+
+
 class FriendlyError(Exception):
     """Lỗi có thông điệp tiếng Việt để hiện thẳng cho anh Linh."""
 
@@ -92,6 +155,13 @@ def _run_assessment(wav_path: Path, reference_text: str, use_prosody: bool):
         except Exception:
             prosody_on = False
     pa.apply_to(rec)
+    if not scripted:  # nói tự do: gợi ý tên riêng cho Azure; có câu mẫu thì Azure đã biết chữ cần nghe
+        try:
+            grammar = speechsdk.PhraseListGrammar.from_recognizer(rec)
+            for ph in all_phrases():
+                grammar.addPhrase(ph)
+        except Exception:
+            pass  # danh sách cụm từ chỉ giúp nhận dạng, lỗi thì vẫn chấm như cũ
 
     segments: list[dict] = []
     errors: list[tuple] = []
@@ -125,6 +195,7 @@ def _summarize(segments: list[dict], reference_text: str, prosody_on: bool) -> d
     texts, words, seg_scores, spans = [], [], [], []
     for s in segments:
         nb = (s.get("NBest") or [{}])[0]
+        nb_conf = nb.get("Confidence")
         texts.append(s.get("DisplayText") or nb.get("Display", ""))
         spa = nb.get("PronunciationAssessment", {})
         nb_words = nb.get("Words", [])
@@ -158,6 +229,7 @@ def _summarize(segments: list[dict], reference_text: str, prosody_on: bool) -> d
                     "phonemes": phs,  # mọi âm của từ kèm điểm, "heard" = âm Azure nghe ra nếu khác
                     "prosody": flags,  # UnexpectedBreak / MissingBreak / Monotone
                     "pause": round(brk.get("BreakLength", 0) / 1e7, 2),  # giây im trước từ này
+                    "confidence": w.get("Confidence", nb_conf),  # độ tin cậy nhận dạng (nếu Azure trả); thấp = nghi nghe nhầm
                 }
             )
 

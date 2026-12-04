@@ -169,6 +169,7 @@ button.chip.on, a.chip.on { background: var(--primary); color: #fff }
 .subscores { flex: 1; display: grid; gap: var(--s2) }
 .subscore { display: grid; grid-template-columns: 1fr auto; gap: 2px var(--s3); font-size: var(--fs-sm) }
 .subscore b { font-variant-numeric: tabular-nums }
+.subscore[title] { cursor: help }
 .subscore .bar { grid-column: 1 / -1; height: 6px }
 
 /* ---------- thanh tiến độ */

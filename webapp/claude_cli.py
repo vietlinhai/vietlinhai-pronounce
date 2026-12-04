@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import json
 import re
 import shutil
@@ -115,19 +116,103 @@ def _mistakes(d: dict) -> None:
     d["mistakes"] = out[:5]
 
 
-async def eval_turn(question: str, answer: str, bad_words: list[dict], known_patterns: list[dict] = ()) -> dict:
+# Điểm ngữ pháp do code tính từ danh sách lỗi, không để Claude tự cho điểm (trước đây dồn vào 35-62, mâu thuẫn với chính danh sách lỗi).
+SEV_PENALTY = {"nặng": 15, "vừa": 8, "nhẹ": 3}
+GRAMMAR_FLOOR = 20
+SCALES = {
+    "grammar": "Do app tính từ danh sách lỗi: 100 điểm, trừ 15 cho mỗi lỗi nặng, 8 cho lỗi vừa, 3 cho lỗi nhẹ, thấp nhất 20. Không có lỗi = 100. "
+               "Chỉ tính lỗi ngữ pháp thật; gợi ý nói hay hơn và chữ Azure nghe nhầm không bị trừ.",
+    "vocab": "Claude đánh dấu, app tính: 100 điểm, trừ 15 cho mỗi từ dùng sai nghĩa, 6 cho mỗi từ chưa tự nhiên, 8 nếu cả câu dùng từ quá đơn giản hoặc lặp từ; thấp nhất 30. "
+             "Tham chiếu: 90 trở lên = từ chính xác và tự nhiên; 75 đến 89 = đúng nhưng hơi đơn giản hoặc lặp từ; 60 đến 74 = vài từ dùng sai nghĩa; dưới 60 = nhiều từ sai làm khó hiểu.",
+    "content": "Claude đánh dấu, app tính: đúng trọng tâm câu hỏi 60 điểm (trả lời một phần 40, lạc đề 15), cộng 20 nếu có ví dụ cụ thể, cộng 15 nếu đủ ý mà câu hỏi cần. "
+               "Tham chiếu: 90 trở lên = đúng trọng tâm, đủ ý, có ví dụ; 75 đến 89 = đúng trọng tâm nhưng thiếu ví dụ hoặc chi tiết; 60 đến 74 = lạc một phần hoặc quá chung chung; dưới 60 = không trả lời được câu hỏi.",
+}
+VOCAB_PENALTY = {"wrong": 15, "awkward": 6, "simple": 8}
+VOCAB_FLOOR = 30
+RELEVANCE = {"direct": 60, "partial": 40, "off": 15}
+
+
+def vocab_score(wrong: int, awkward: int, simple: bool) -> int:
+    return max(VOCAB_FLOOR, 100 - VOCAB_PENALTY["wrong"] * wrong - VOCAB_PENALTY["awkward"] * awkward - VOCAB_PENALTY["simple"] * bool(simple))
+
+
+def content_score(relevance: str, example: bool, complete: bool) -> int:
+    return min(100, RELEVANCE.get(relevance, RELEVANCE["partial"]) + 20 * bool(example) + 15 * bool(complete))
+
+
+def grammar_score(mistakes: list[dict]) -> int:
+    return max(GRAMMAR_FLOOR, 100 - sum(SEV_PENALTY.get(m.get("severity"), SEV_PENALTY["vừa"]) for m in mistakes))
+
+
+def norm_words(s: str) -> list[str]:
+    return re.findall(r"[a-z0-9']+", str(s).lower().replace("\u2019", "'"))
+
+
+def similarity(a: str, b: str) -> float:
+    """Độ giống 0..1 giữa hai câu, so từng từ, bỏ hoa thường và dấu câu."""
+    return difflib.SequenceMatcher(None, norm_words(a), norm_words(b), autojunk=False).ratio()
+
+
+def _has_word(text: str, w: str) -> bool:
+    return bool(w) and re.search(r"(?<![\w'])" + re.escape(w) + r"(?![\w'])", text, re.I) is not None
+
+
+def _word_marks(v) -> list[dict]:
+    return [{"word": str(x.get("word") or "").strip()[:60], "better": str(x.get("better") or "").strip()[:60]}
+            for x in (v if isinstance(v, list) else []) if isinstance(x, dict) and str(x.get("word") or "").strip()][:5]
+
+
+def _misheard(d: dict) -> None:
+    out = []
+    for m in d.get("misheard") or []:
+        if isinstance(m, dict):
+            h, l = str(m.get("heard") or "").strip()[:60], str(m.get("likely") or "").strip()[:60]
+            if h and l and norm_words(h) != norm_words(l):
+                out.append({"heard": h, "likely": l})
+    d["misheard"] = out[:6]
+
+
+def _style_tips(d: dict) -> None:
+    out = []
+    for m in d.get("style_tips") or []:
+        if isinstance(m, dict) and str(m.get("better") or "").strip():
+            out.append({"instead": str(m.get("instead") or "").strip()[:200], "better": str(m["better"]).strip()[:300],
+                        "note_vi": str(m.get("note_vi") or "").strip()[:300]})
+    d["style_tips"] = out[:3]
+
+
+async def eval_turn(question: str, answer: str, bad_words: list[dict], known_patterns: list[dict] = (),
+                    prev: dict | None = None, low_conf: list[str] = ()) -> dict:
+    """Chấm một câu trả lời nói tự do. prev = lần nói trước của đúng câu hỏi này
+    {"answer", "corrected", "mistakes": [{"original", "corrected", "pattern_key"}]} để không viết lại câu đã sửa và so lỗi."""
     bad = "; ".join(
         f"{w['word']} ({w['accuracy']:.0f}" + (": " + " ".join("/" + p["ipa"] + "/" for p in w["bad_phonemes"]) if w["bad_phonemes"] else "") + ")"
         for w in bad_words
     ) or "(không có)"
     known = "\n".join(f"- {p['pattern_key']}: {p['pattern']}" for p in known_patterns) or "(sổ còn trống)"
     profile = profile_text() or "(không có hồ sơ, chỉ dựa vào ý anh vừa nói)"
-    prompt = f"""Chấm câu trả lời phỏng vấn tiếng Anh nói của anh Linh (người Việt). Câu trả lời là chữ do Azure nhận dạng giọng nói chép lại, nên bỏ qua chính tả và dấu câu; chỉ chấm ngữ pháp, từ vựng, nội dung.
+    sim = similarity(answer, prev["corrected"]) if prev and prev.get("corrected") else 0.0
+    prev_block = ""
+    if prev and sim >= 0.5:
+        old = "\n".join(f"  - {m['original']} -> {m['corrected']} (pattern_key: {m['pattern_key']})" for m in prev.get("mistakes") or []) or "  (không có)"
+        prev_block = f"""
+ĐÂY LÀ LẦN NÓI LẠI cùng câu hỏi. Lần trước anh nói: "{prev.get('answer', '')}"
+Câu đã sửa đã gợi ý cho anh lần trước: "{prev['corrected']}"
+Lỗi ngữ pháp lần trước:
+{old}
+Độ giống giữa câu mới và câu đã sửa (code tính, so từng từ): {sim * 100:.0f}%
+Quy tắc nói lại:
+- Câu mới khớp câu đã sửa (giống từ 90% trở lên, chỉ khác ở chỗ nghi Azure nghe nhầm) thì mistakes = [], style_tips = [], corrected = nguyên văn câu mới. TUYỆT ĐỐI không đề xuất cách nói khác cho phần đã khớp.
+- Giống ít hơn: chỉ bắt lỗi ngữ pháp thật trong câu mới. Lỗi lần trước còn nguyên thì báo lại với đúng pattern_key cũ; lỗi đã hết thì không nhắc (app tự ghi "đã sửa được").
+"""
+    low = ", ".join(low_conf) or "(không có)"
+    prompt = f"""Chấm câu trả lời tiếng Anh nói của anh Linh (người Việt). Câu trả lời là chữ do Azure nhận dạng giọng nói chép lại (nói tự do, không có câu mẫu), nên Azure có thể NGHE NHẦM. Bỏ qua chính tả, viết hoa, dấu câu.
 
 Câu hỏi: {question}
 Câu trả lời: {answer}
+Từ Azure nhận dạng kém (độ tin cậy thấp hoặc điểm chính xác rất thấp, nghi nghe nhầm): {low}
 Từ phát âm kém theo Azure (từ, điểm, âm kém IPA): {bad}
-
+{prev_block}
 Hồ sơ thật của anh Linh (chỉ dùng các dữ kiện này cho câu trả lời mẫu, không bịa thêm kinh nghiệm hay con số):
 <ho_so>
 {profile}
@@ -136,34 +221,72 @@ Hồ sơ thật của anh Linh (chỉ dùng các dữ kiện này cho câu trả
 Các cấu trúc đã có trong Sổ cấu trúc câu của anh Linh (pattern_key: công thức):
 {known}
 
-Trả về đúng một JSON theo schema:
-{{"grammar": số 0-100 (ngữ pháp),
- "vocab": số 0-100 (từ vựng và độ tự nhiên),
- "content": số 0-100 (đúng trọng tâm câu hỏi, đủ ý, có ví dụ cụ thể),
+PHÂN BIỆT BA THỨ, đừng trộn:
+1. mistakes: CHỈ lỗi ngữ pháp THẬT khiến câu sai theo ngữ pháp tiếng Anh: sai thì, thiếu hoặc thừa mạo từ, sai chủ vị (he don't), sai giới từ, sai trật tự từ, sai dạng từ, câu cụt/thiếu thành phần chính. Mỗi lỗi một mục (không tách một lỗi thành nhiều mục), `original` là đoạn NGẮN nhất chứa lỗi (một đến vài từ), tối đa 5. Câu đã đúng ngữ pháp thì mistakes = [] dù chưa hay. Chỉ ghi lỗi khi CHẮC CHẮN câu sai theo ngữ pháp tiếng Anh; nghi ngờ, hoặc chỉ là cách nói khác, ít gặp, hơi cũ, thì KHÔNG ghi vào mistakes (bỏ, hoặc để vào style_tips).
+   Mức độ (severity): "nặng" = làm người nghe hiểu sai hoặc câu cụt, thiếu động từ chính; "vừa" = lỗi ngữ pháp rõ ràng nhưng vẫn hiểu (sai thì, sai chủ vị như "he don't", thiếu mạo từ trước danh từ chính, sai giới từ, sai trật tự từ); "nhẹ" = lỗi nhỏ gần như không ảnh hưởng (mạo từ không quan trọng, số ít/số nhiều ít ảnh hưởng, giới từ nhỏ).
+2. misheard: chữ Azure có vẻ NGHE NHẦM chứ anh không nói sai ngữ pháp: chữ không hợp nghĩa trong câu, gần âm với từ hợp lý hơn, tên riêng hoặc thuật ngữ bị biến dạng (ví dụ "Cloud" thay cho "Claude", "end it end" thay cho "n8n", "The Empty" thay cho "VNPT", "feeling sad" thay cho "freelancer"), thường nằm trong danh sách từ nhận dạng kém. Chỗ này KHÔNG được tính là lỗi ngữ pháp, KHÔNG đưa vào mistakes, và cũng KHÔNG tính là từ dùng sai (vocab_wrong, vocab_awkward). Mỗi mục {{"heard": chữ Azure chép, "likely": từ anh có thể đã nói}}. Chỉ báo khi khá chắc.
+3. style_tips: cách diễn đạt tự nhiên hơn cho phần ĐÃ ĐÚNG ngữ pháp (chọn từ hay hơn, nói gọn hơn). Không bắt buộc, tối đa 3, [] nếu câu đã tự nhiên. KHÔNG trừ điểm. Không nhét vào mistakes.
+
+Trả về đúng một JSON theo schema (KHÔNG có trường điểm nào: app tự tính điểm ngữ pháp từ mistakes, từ vựng và nội dung từ các dấu bên dưới; chỉ đánh dấu đúng sự thật, đừng đoán điểm):
+{{"vocab_wrong": [{{"word": "từ anh dùng SAI NGHĨA trong ngữ cảnh (không phải lỗi chia từ)", "better": "từ đúng"}}] (tối đa 5, [] nếu không có),
+ "vocab_awkward": [{{"word": "từ đúng nghĩa nhưng nghe gượng, không tự nhiên với người bản xứ", "better": "từ tự nhiên hơn"}}] (tối đa 5, [] nếu không có),
+ "vocab_simple": true nếu cả câu chỉ toàn từ rất đơn giản hoặc lặp một từ nhiều lần, ngược lại false,
+ "content_relevance": "direct" nếu trả lời thẳng trọng tâm câu hỏi | "partial" nếu chỉ trả lời một phần hoặc quá chung chung | "off" nếu lạc đề hoặc không trả lời,
+ "content_example": true nếu có ví dụ hoặc chi tiết cụ thể (tên, số, việc đã làm), ngược lại false,
+ "content_complete": true nếu đã nói đủ các ý mà câu hỏi cần, ngược lại false,
  "mistakes": [{{"original": "đoạn anh nói sai, chép nguyên văn",
-   "corrected": "câu đúng, tự nhiên kiểu Anh-Mỹ",
-   "pattern": "cấu trúc chuẩn dạng công thức, ví dụ S + have been + V-ing + for/since + time, I'm used to + V-ing, It depends on + N",
-   "pattern_key": "khoá ngắn tiếng Anh viết thường nối bằng gạch ngang, ví dụ present-perfect-continuous, used-to-ving, article-a-an-the",
+   "corrected": "đoạn đó sau khi sửa đúng, sửa tối thiểu",
+   "pattern": "cấu trúc chuẩn dạng công thức, ví dụ S + have been + V-ing + for/since + time, S(he/she/it) + doesn't + V",
+   "pattern_key": "khoá ngắn tiếng Anh viết thường nối bằng gạch ngang, ví dụ present-perfect-continuous, subject-verb-agreement-does",
    "category": "một trong: {", ".join(CATEGORIES)}",
    "explanation_vi": "2-4 câu tiếng Việt dễ hiểu: vì sao dùng như vậy",
    "examples": ["2 câu ví dụ khác dùng đúng cấu trúc"],
-   "severity": "nặng (gây hiểu sai) | vừa | nhẹ (chỉ chưa tự nhiên)"}}],
- "corrected": "cả câu trả lời viết lại tự nhiên kiểu Anh-Mỹ, giữ ý và độ dài gần như cũ",
- "model_answer": "câu trả lời mẫu hoàn hảo để anh tập nói theo: câu đầu trả lời thẳng câu hỏi; đủ ý mà câu hỏi cần; một ví dụ cụ thể lấy từ hồ sơ thật hoặc từ ý anh vừa nói; câu cuối chốt lại hoặc mời bước tiếp theo. Giọng nói tự nhiên kiểu Anh-Mỹ, ngôi thứ nhất, câu ngắn, từ thông dụng dễ phát âm, 60-110 từ, viết số bằng chữ, không gạch đầu dòng. Ý anh nói sai sự thật so với hồ sơ thì theo hồ sơ.",
+   "severity": "nặng | vừa | nhẹ"}}],
+ "corrected": "CHÍNH câu anh nói, chỉ sửa đúng các lỗi trong mistakes, giữ nguyên từ ngữ, thứ tự và cách nói của anh. Không đổi từ đồng nghĩa, không làm câu hay hơn, không viết lại. Không có lỗi thì giống hệt câu anh nói",
+ "misheard": [{{"heard": "chữ Azure chép", "likely": "từ anh có thể đã nói"}}],
+ "style_tips": [{{"instead": "cụm anh nói", "better": "cách nói tự nhiên hơn", "note_vi": "1 câu tiếng Việt vì sao hay hơn"}}],
+ "model_answer": "câu trả lời mẫu hoàn hảo để anh tham khảo và tập nói theo: câu đầu trả lời thẳng câu hỏi; đủ ý mà câu hỏi cần; một ví dụ cụ thể lấy từ hồ sơ thật hoặc từ ý anh vừa nói; câu cuối chốt lại hoặc mời bước tiếp theo. Giọng nói tự nhiên kiểu Anh-Mỹ, ngôi thứ nhất, câu ngắn, từ thông dụng dễ phát âm, 60-110 từ, viết số bằng chữ, không gạch đầu dòng. Ý anh nói sai sự thật so với hồ sơ thì theo hồ sơ.",
  "pron_tips": [{{"word": "từ", "ipa": "/IPA chuẩn Anh-Mỹ/", "tip": "mẹo phát âm cho người Việt, 1 câu"}}],
  "comment": "1-2 câu tiếng Việt về nội dung: thiếu gì, nên thêm ví dụ gì"}}
-Quy tắc mistakes: tối đa 5, chỉ lỗi ngữ pháp hoặc diễn đạt thật, [] nếu không có. Bỏ qua chỗ nghi do Azure nhận dạng sai chữ (từ lạ, vô nghĩa, đồng âm). Cùng một cấu trúc với mục đã có trong sổ thì dùng lại đúng pattern_key cũ, không tạo khoá mới trùng nghĩa.
+
+Cách app tính điểm từ các dấu của anh (đánh dấu nghiêm túc, cùng một câu thì dấu phải như nhau mỗi lần):
+- Từ vựng: {SCALES['vocab']}
+- Nội dung: {SCALES['content']}
+Cùng một cấu trúc với mục đã có trong sổ thì dùng lại đúng pattern_key cũ, không tạo khoá mới trùng nghĩa.
 pron_tips chọn 1-3 từ sai nặng nhất trong danh sách Azure, [] nếu danh sách trống. Tiếng Việt ngắn gọn, gọi người học là "anh", không khen chung chung."""
 
     def check(d):
-        _score(d, "grammar", "vocab", "content")
+        _misheard(d)
+        heard = {w for x in d["misheard"] for w in norm_words(x["heard"])}
+        # chữ Azure nghe nhầm cũng không tính là dùng sai từ
+        d["vocab_wrong"], d["vocab_awkward"] = [[x for x in _word_marks(d.get(k)) if not heard & set(norm_words(x["word"]))] for k in ("vocab_wrong", "vocab_awkward")]
+        d["vocab_simple"], d["content_example"], d["content_complete"] = (d.get(k) is True for k in ("vocab_simple", "content_example", "content_complete"))
+        d["content_relevance"] = str(d.get("content_relevance") or "partial").strip().lower()
+        d["vocab"] = vocab_score(len(d["vocab_wrong"]), len(d["vocab_awkward"]), d["vocab_simple"])
+        d["content"] = content_score(d["content_relevance"], d["content_example"], d["content_complete"])
         _mistakes(d)
+        _style_tips(d)
         _list(d, "pron_tips", 3)
-        d["corrected"] = str(d["corrected"])
+        # "Cloud" -> "Claude" là Azure nghe nhầm, không phải lỗi ngữ pháp dù Claude lỡ ghi vào mistakes
+        d["mistakes"] = [m for m in d["mistakes"] if norm_words(m["original"]) != norm_words(m["corrected"])]  # "sửa" mà không đổi chữ nào thì không phải lỗi
+        d["mistakes"] = [m for m in d["mistakes"]
+                         if not any(_has_word(m["original"], x["heard"]) and _has_word(m["corrected"], x["likely"]) for x in d["misheard"])]
+        same_as_prev = bool(prev and prev.get("corrected") and norm_words(answer) == norm_words(prev["corrected"]))
+        if same_as_prev:  # nói lại đúng câu đã sửa: không còn lỗi, không gợi ý câu khác
+            d["mistakes"], d["style_tips"] = [], []
+        corrected = str(d.get("corrected") or "").strip()
+        if not d["mistakes"] or not corrected:
+            corrected = answer  # không lỗi thì câu đã sửa giống hệt câu anh nói
+        else:
+            for x in d["misheard"]:
+                corrected = re.sub(r"(?<![\w'])" + re.escape(x["heard"]) + r"(?![\w'])", x["likely"], corrected, flags=re.I)
+        d["corrected"] = corrected
+        d["grammar"] = grammar_score(d["mistakes"])
         d["model_answer"] = str(d.get("model_answer") or "").strip()[:1500]
         d["comment"] = str(d.get("comment") or "")
+        d["similarity"] = round(sim, 3) if prev and sim >= 0.5 else None
         # giao diện và tổng kết buổi đọc "errors" dạng ngắn
-        d["errors"] = [{"wrong": m["original"], "right": m["corrected"], "note": m["explanation_vi"].split(". ")[0]} for m in d["mistakes"]]
+        d["errors"] = [{"wrong": m["original"], "right": m["corrected"], "note": m["explanation_vi"].split(". ")[0], "severity": m["severity"]} for m in d["mistakes"]]
 
     return await ask_json(prompt, check)
 

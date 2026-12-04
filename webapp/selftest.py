@@ -176,7 +176,7 @@ _bt = webapp.db.exec_("INSERT INTO turns(session_id, q_idx, prompt, recognized_t
 _real_eval = webapp.cc.eval_turn
 
 
-async def _fake_eval(question, answer, bad, known):
+async def _fake_eval(question, answer, bad, known, *_):
     return {"mistakes": [{"original": "I has", "corrected": "I have", "pattern": "I + have", "pattern_key": "selftest-bf", "category": "khác",
                           "explanation_vi": "", "examples": [], "severity": "vừa"}]}
 

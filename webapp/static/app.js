@@ -54,7 +54,8 @@ async function api(path, opts = {}) {
 // ============================================================ component dùng lại
 const ring = (v, size = "") => `<div class="ring ${size} ${cls(v)}" style="--v:${v == null ? 0 : Math.round(v)}" role="img" aria-label="${fmt(v)} điểm"><b>${fmt(v)}</b></div>`;
 const bar = (v, max = 100, kind = "") => `<div class="bar ${kind}"><i style="width:${Math.max(0, Math.min(100, (v || 0) * 100 / max))}%"></i></div>`;
-const subscore = (label, v) => `<div class="subscore"><span>${label}</span><b class="c-${cls(v)}">${fmt(v)}</b>${bar(v, 100, cls(v))}</div>`;
+let SCALES = {};  // thang điểm ngữ pháp / từ vựng / nội dung, lấy từ server (cùng nguồn với prompt của Claude)
+const subscore = (label, v, tip = "") => `<div class="subscore"${tip ? ` title="${esc(tip)}"` : ""}><span>${label}${tip ? ` <span class="mute" aria-hidden="true">ⓘ</span>` : ""}</span><b class="c-${cls(v)}">${fmt(v)}</b>${bar(v, 100, cls(v))}</div>`;
 const empty = (icon, title, text, action = "") => `<div class="empty"><div class="empty-ico">${ico(icon, 32)}</div><h3>${esc(title)}</h3><p>${text}</p>${action}</div>`;
 const skeleton = (n = 3) => `<div class="card"><div class="skel h-lg"></div>${'<div class="skel w-80"></div><div class="skel w-60"></div>'.repeat(n)}</div>`;
 const pageHead = (title, sub = "", right = "") => `<div class="page-head"><div class="grow"><h1>${title}</h1>${sub ? `<p>${sub}</p>` : ""}</div>${right}</div>`;
@@ -595,7 +596,7 @@ SETUP.pairs = body => {
 
 // ============================================================ buổi luyện: một câu một màn
 // S.turns[q] = mọi lần nói của câu q (lần 1, lần 2...), S.view[q] = id lần đang xem.
-const S = { sess: null, items: [], planned: [], idx: 0, turns: {}, dict: {}, view: {}, followups: {}, phase: null, phaseQ: -1, waitFollow: false };
+const S = { sess: null, items: [], planned: [], idx: 0, turns: {}, fixes: {}, dict: {}, view: {}, followups: {}, phase: null, phaseQ: -1, waitFollow: false };
 const isQA = () => !!MODES[S.sess.mode].qa;
 const isReview = () => S.sess.mode === "review";
 const REVIEW_KINDS = { a: ["Nói lại câu đúng", "Câu anh từng nói sai. Nói lại câu này cho đúng."],
@@ -617,9 +618,10 @@ const viewedTurn = q => { const ts = S.turns[q] || []; return ts.find(t => t.id 
 
 function loadSession(s) {
   S.sess = { id: s.id, mode: s.mode, topic: s.topic || "", settings: s.settings || {}, report: s.report || null, grammar_top: s.grammar_top || [] };
-  S.items = [...s.items]; S.planned = s.items; S.turns = {}; S.dict = {}; S.view = {}; S.followups = {}; S.phase = null;
+  S.items = [...s.items]; S.planned = s.items; S.turns = {}; S.fixes = {}; S.dict = {}; S.view = {}; S.followups = {}; S.phase = null;
   for (const t of s.turns || []) {
     if (t.status === "dict") S.dict[t.q_idx] = t;
+    else if (t.claude?.fix_of) (S.fixes[t.claude.fix_of] ||= []).push(t);  // lần nói lại câu đã sửa, không tính vào điểm buổi
     else (S.turns[t.q_idx] ||= []).push(t);
     if (t.prompt) S.items[t.q_idx] = t.prompt;
   }
@@ -697,9 +699,10 @@ function renderRun() {
   $("#dots").onclick = e => { const d = e.target.closest(".dot"); if (d) goTo(+d.dataset.q); };
   $("#qHint").onclick = e => { const x = e.target.closest(".sent[data-q]"); if (x) goTo(+x.dataset.q); else if (e.target.closest("#dictCheck")) checkDict(); };
   $("#result").onclick = e => {
-    const b = e.target.closest("[data-att],[data-retry]");
+    const b = e.target.closest("[data-att],[data-retry],[data-fix]");
     if (!b) return;
     if (b.dataset.att) { S.view[S.idx] = +b.dataset.att; renderResult(); renderDock(); }
+    else if (b.dataset.fix) recordTurn(+b.dataset.fix);
     else retryClaude(+b.dataset.retry);
   };
 }
@@ -837,7 +840,9 @@ function onLevel(rms, t) {
   const tm = $("#timer"); if (tm) tm.textContent = t.toFixed(1).replace(".", ",") + " s";
 }
 
-async function doRecord() {
+function doRecord() { return recordTurn(null); }
+// fixOf = id lượt Claude đã chấm: nói lại CÂU ĐÃ SỬA của lượt đó (Azure chấm theo câu mẫu, không gọi Claude)
+async function recordTurn(fixOf) {
   if (Rec.active) { Rec.stopNow = true; return; }
   if (S.phase || !S.sess || (isListen() && !S.dict[S.idx])) return;
   const sessId = S.sess.id, qIdx = S.idx, prompt = S.items[qIdx];
@@ -860,7 +865,8 @@ async function doRecord() {
   S.phase = "azure"; renderDock(); renderResult();
   const fd = new FormData();
   fd.append("session_id", sessId); fd.append("q_idx", qIdx); fd.append("prompt", prompt);
-  fd.append("reference_text", isQA() || isReview() ? "" : prompt);  // bài ôn: server tự lấy câu mẫu
+  fd.append("reference_text", isQA() || isReview() ? "" : prompt);  // bài ôn, câu đã sửa: server tự lấy câu mẫu
+  if (fixOf) fd.append("fix_of", fixOf);
   fd.append("audio", r.blob, "rec.wav");
   let turn = null;
   try { turn = await api("/api/assess", { method: "POST", body: fd }); }
@@ -868,6 +874,11 @@ async function doRecord() {
   if (S.sess?.id === sessId) S.phase = null;
   refreshUsage();
   if (!turn || S.sess?.id !== sessId) return;
+  if (fixOf) {
+    (S.fixes[fixOf] ||= []).push(turn);
+    if (here()) { renderResult(); renderDock(); revealResult(); }
+    return;
+  }
   (S.turns[qIdx] ||= []).push(turn);
   S.view[qIdx] = turn.id;  // kết quả mới thay vào chỗ cũ
   if (turn.status === "too_short") toast(`Câu trả lời quá ngắn (dưới ${isReview() ? 3 : 5} từ). Mời anh nói lại đầy đủ hơn.`, "warn");
@@ -963,10 +974,10 @@ function modelAnswerHtml(t, retry) {
   const m = t.claude.model_answer;
   if (!m) return retry ? `<div class="said"><h4>Câu trả lời mẫu</h4><p class="mute small" style="margin:0 0 8px">Lượt này chấm trước khi có câu trả lời mẫu.</p>
     <button class="btn btn-sm" data-retry="${t.id}">${ico("sparkle", 16)} Chấm lại để có câu trả lời mẫu</button></div>` : "";
-  return `<div class="said"><h4>Câu trả lời mẫu (tập nói theo)</h4><div class="fix"><p>${esc(m)}</p>
+  return `<div class="said"><h4>Câu trả lời mẫu (bài mẫu tham khảo, không phải đáp án để chấm)</h4><div class="fix"><p>${esc(m)}</p>
       <button class="btn btn-sm" data-tts="${esc(m)}" title="Nghe câu trả lời mẫu">${ico("speaker", 16)}</button><button class="btn btn-sm" data-tts="${esc(m)}" data-speed="0.85" title="Nghe chậm">0.85x</button></div>
     <div class="row" style="margin-top:8px"><button class="btn btn-sm btn-primary" data-practice="${esc(m)}" data-topic="${esc((t.prompt || "").slice(0, 80))}">${ico("mic", 16)} Tập nói câu này</button>
-      <span class="mute small">Mở bài Nhại giọng ở tab mới, buổi phỏng vấn này vẫn giữ nguyên.</span></div></div>`;
+      <span class="mute small">Mở bài Nhại giọng ở tab mới (Azure chấm theo câu mẫu, ngữ pháp mặc định 100, không gọi Claude); buổi này vẫn giữ nguyên.</span></div></div>`;
 }
 document.addEventListener("click", async e => {  // nút "Tập nói câu này": tạo buổi Nhại giọng từ câu trả lời mẫu, mỗi câu một màn
   const b = e.target.closest("[data-practice]");
@@ -986,16 +997,48 @@ function claudeBlock(t, retry) {
   if (t.claude_status === "pending") return head + `<div class="row mute small"><span class="spin"></span> Claude đang phân tích... anh cứ sang câu tiếp.</div><div class="skel w-80"></div><div class="skel w-60"></div><div class="skel box"></div>`;
   if (t.claude_status !== "done") return head + `<p class="mute">Chưa có nhận xét của Claude.${t.claude && t.claude.error ? " (" + esc(t.claude.error) + ")" : ""} Điểm phát âm vẫn đúng.</p>
     ${retry ? `<button class="btn btn-sm" data-retry="${t.id}">${ico("redo", 16)} Thử lại</button>` : ""}`;
-  const c = t.claude;
-  return head + `<div class="score-line">${ring(langScore(t))}<div class="subscores">${subscore("Ngữ pháp", c.grammar)}${subscore("Từ vựng, độ tự nhiên", c.vocab)}${subscore("Nội dung", c.content)}</div></div>
+  const c = t.claude, neu = Array.isArray(c.style_tips);  // neu = chấm theo cách mới (điểm ngữ pháp do app tính từ danh sách lỗi)
+  const ms = c.mistakes || [], tipG = neu || c.grammar_by_code ? SCALES.grammar : "Điểm ngữ pháp cũ do Claude tự cho. Bấm 'Tính lại điểm ngữ pháp các lượt cũ' trong Cài đặt để tính theo cách mới.";
+  const cmp = c.compare;
+  return head + `<div class="score-line">${ring(langScore(t))}<div class="subscores">${subscore("Ngữ pháp", c.grammar, tipG)}${subscore("Từ vựng, độ tự nhiên", c.vocab, SCALES.vocab)}${subscore("Nội dung", c.content, SCALES.content)}</div></div>
+    ${cmp ? compareHtml(cmp, c) : ""}
     ${c.n_saved ? `<div class="alert info">Đã ghi ${c.n_saved} lỗi vào <a href="#/cau-truc/so">Sổ cấu trúc câu</a> để ôn lại.</div>` : ""}
-    ${c.errors.length ? `<div class="said"><h4>Lỗi ngữ pháp, diễn đạt</h4><ul class="tight err-list">${c.errors.map(e => `<li><s>${esc(e.wrong)}</s> → <b>${esc(e.right)}</b> <span class="mute small">${esc(e.note)}</span></li>`).join("")}</ul></div>`
-      : `<div class="alert info">Không có lỗi ngữ pháp đáng kể.</div>`}
-    <div class="said"><h4>Câu sửa lại tự nhiên</h4><div class="fix"><p>${esc(c.corrected)}</p>
-      <button class="btn btn-sm" data-tts="${esc(c.corrected)}" title="Nghe câu sửa">${ico("speaker", 16)}</button><button class="btn btn-sm" data-tts="${esc(c.corrected)}" data-speed="0.85" title="Nghe chậm">0.85x</button></div></div>
+    ${(neu ? ms : c.errors).length ? `<div class="said"><h4>Lỗi ngữ pháp</h4><ul class="tight err-list">${(neu ? ms : c.errors).map(e => {
+        const sev = e.severity || "vừa", w = e.original ?? e.wrong, r = e.corrected ?? e.right, note = e.note ?? (e.explanation_vi || "").split(". ")[0];
+        return `<li><s>${esc(w)}</s> → <b>${esc(r)}</b> <span class="chip ${SEV_CLS[sev] || ""} xs" title="Mỗi lỗi ${sev} trừ ${SEV_PTS[sev] ?? 8} điểm ngữ pháp">${esc(sev)} −${SEV_PTS[sev] ?? 8}</span> <span class="mute small">${esc(note)}</span></li>`; }).join("")}</ul></div>`
+      : `<div class="alert info">Câu này đúng ngữ pháp.</div>`}
+    ${neu && !ms.length ? "" : `<div class="said"><h4>${neu ? "Câu đã sửa (chỉ sửa lỗi, giữ cách nói của anh)" : "Câu sửa lại tự nhiên"}</h4><div class="fix"><p>${esc(c.corrected)}</p>
+      <button class="btn btn-sm" data-tts="${esc(c.corrected)}" title="Nghe câu sửa">${ico("speaker", 16)}</button><button class="btn btn-sm" data-tts="${esc(c.corrected)}" data-speed="0.85" title="Nghe chậm">0.85x</button></div>
+      ${neu && retry ? `<div class="row" style="margin-top:8px"><button class="btn btn-sm btn-primary" data-fix="${t.id}">${ico("mic", 16)} Nói lại câu đã sửa</button>
+        <span class="mute small">Azure chấm theo câu này; ngữ pháp mặc định 100 vì câu mẫu đã đúng.</span></div>` : ""}${fixHtml(t)}</div>`}
+    ${c.misheard?.length ? `<div class="said"><h4>Azure nghe nhầm (không tính lỗi ngữ pháp)</h4><ul class="tight">${c.misheard.map(m =>
+        `<li>Azure nghe thành <b>"${esc(m.heard)}"</b>, có thể anh nói <b>"${esc(m.likely)}"</b>: nên phát âm rõ hơn. <button class="chip" data-tts="${esc(m.likely)}" data-speed="0.7">${ico("speaker", 12)} ${esc(m.likely)}</button></li>`).join("")}</ul></div>` : ""}
+    ${c.style_tips?.length ? `<div class="said"><h4>Cách nói hay hơn (không bắt buộc)</h4><ul class="tight">${c.style_tips.map(x =>
+        `<li>${x.instead ? `<s>${esc(x.instead)}</s> → ` : ""}<b>${esc(x.better)}</b> <span class="mute small">${esc(x.note_vi)}</span></li>`).join("")}</ul></div>` : ""}
     ${modelAnswerHtml(t, retry)}
     ${c.comment ? `<div class="said"><h4>Nội dung</h4><p style="margin:0">${esc(c.comment)}</p></div>` : ""}
     ${c.pron_tips.length ? `<div class="said"><h4>Mẹo phát âm</h4><ul class="tight">${c.pron_tips.map(p => `<li><b>${esc(p.word)}</b> ${esc(p.ipa)}: ${esc(p.tip)}</li>`).join("")}</ul></div>` : ""}`;
+}
+const SEV_PTS = { "nặng": 15, "vừa": 8, "nhẹ": 3 };
+const pts = (a, b) => a == null || b == null ? "" : ` <span class="${b >= a ? "c-ok" : "c-bad"}">(${b >= a ? "+" : ""}${Math.round(b - a)})</span>`;
+// So với lần nói trước của đúng câu hỏi này (server so lỗi bằng code): điểm tăng giảm, lỗi đã sửa được, lỗi còn lại
+function compareHtml(m, c) {
+  const p = m.prev || {}, row = (label, k) => p[k] == null ? "" : `<span>${label} ${fmt(p[k])} → <b>${fmt(c[k])}</b>${pts(p[k], c[k])}</span>`;
+  return `<div class="said"><h4>So với lần nói trước</h4><div class="row small" style="gap:16px">${row("Ngữ pháp", "grammar")}${row("Từ vựng", "vocab")}${row("Nội dung", "content")}</div>
+    <ul class="tight" style="margin-top:6px">${m.fixed.map(x => `<li class="c-ok">✓ Đã sửa được: <s>${esc(x)}</s></li>`).join("")}
+    ${m.remaining.map(x => `<li class="c-bad">✗ Còn lỗi: <b>${esc(x)}</b></li>`).join("")}${m.new.map(x => `<li class="c-mid">+ Lỗi mới: <b>${esc(x)}</b></li>`).join("")}
+    ${m.fixed.length + m.remaining.length + m.new.length ? "" : `<li class="mute">Lần trước và lần này đều không có lỗi để so.</li>`}</ul></div>`;
+}
+// Kết quả các lần nói lại câu đã sửa (lần mới nhất): phát âm, trôi chảy, đầy đủ; từ bỏ sót, đọc sai, chèn thêm hiện trên câu mẫu
+function fixHtml(t) {
+  const list = S.fixes[t.id] || [], f = list[list.length - 1];
+  if (!f) return "";
+  const a = f.azure || {}, s = a.sentence || {};
+  return `<div style="margin-top:10px"><h4>Nói lại câu đã sửa${list.length > 1 ? ` (lần ${list.length})` : ""}</h4>
+    <div class="row small" style="gap:16px"><span>Ngữ pháp <b class="c-ok">100</b> (câu mẫu đã đúng)</span><span>Phát âm <b class="c-${cls(s.pron_score)}">${fmt(s.pron_score)}</b>${pts(t.pron, s.pron_score)}</span>
+      <span>Trôi chảy <b class="c-${cls(s.fluency)}">${fmt(s.fluency)}</b></span><span>Đầy đủ <b class="c-${cls(s.completeness)}">${fmt(s.completeness)}</b></span></div>
+    <div class="words" style="margin-top:6px">${wordSpans(a.words || [])}</div>${badWordsHtml(a.words)}
+    <p class="xs mute" style="margin:6px 0 0">Gạch ngang = bỏ sót, viền đứt = nói thêm. Lần nói lại này không tính vào điểm buổi.</p></div>`;
 }
 function reviewBlock(t, it, retry) {
   const head = `<div class="block-head">${ico("blocks")}<h3>Cấu trúc câu</h3></div>`;
@@ -1484,6 +1527,12 @@ async function renderSettings() {
         <p class="mute small" id="stMicMsg" style="margin:4px 0 0">Nói thử vài câu, thanh xanh nên lên quá nửa.</p></div>
     </div>
     <div class="card"><div class="card-title">${ico("chart")}<h3>Hạn mức Azure tháng này (gói F0)</h3></div><div id="stUsage">${'<div class="skel w-80"></div>'.repeat(2)}</div></div>
+    <div class="card"><div class="card-title">${ico("wave")}<h3>Từ riêng cho Azure nghe đúng</h3></div>
+      <p class="mute small" style="margin:0 0 8px">Khi nói tự do, Azure hay chép sai tên riêng ("Claude" thành "Cloud", "n8n" thành "end it end"). Danh sách này gợi ý cho Azure trước khi nghe. Mỗi dòng một cụm; áp dụng từ lần chấm sau.</p>
+      <div id="stPhrases"><div class="skel w-80"></div></div></div>
+    <div class="card"><div class="card-title">${ico("blocks")}<h3>Điểm ngữ pháp</h3></div>
+      <p class="mute small" style="margin:0 0 8px">Điểm ngữ pháp do app tính từ danh sách lỗi: 100 trừ 15 / 8 / 3 cho mỗi lỗi nặng / vừa / nhẹ (thấp nhất 20). Các lượt chấm trước đây dùng điểm Claude tự cho; bấm nút dưới để tính lại theo cách mới (không gọi Claude). Lượt cũ chưa có mức nặng/vừa/nhẹ thì coi mỗi lỗi là "vừa". Điểm buổi, tiến độ và nhận xét tuần dùng điểm mới.</p>
+      <div class="row"><button class="btn" id="stRescore">${ico("redo", 16)} Tính lại điểm ngữ pháp các lượt cũ theo cách mới</button><span class="mute small" id="stRescoreMsg"></span></div></div>
     <div class="card"><div class="card-title">${ico("list")}<h3>Phím tắt khi luyện</h3></div>
       <div class="row"><kbd>Space</kbd> bắt đầu / dừng nói <span class="spacer"></span><kbd>←</kbd> <kbd>→</kbd> câu trước / sau <span class="spacer"></span><kbd>R</kbd> nói lại câu đang xem</div></div></div>`;
   const vs = await api("/api/voices");
@@ -1513,6 +1562,25 @@ async function renderSettings() {
     } catch (e) { toast(e.message, "error"); }
     if (document.body.contains(b)) b.innerHTML = `${ico("mic", 16)} Thử mic 5 giây`;
   };
+  api("/api/phrases").then(p => {
+    if (!$("#stPhrases")) return;
+    const chips = (xs, none) => xs.length ? xs.map(x => `<span class="chip">${esc(x)}</span>`).join(" ") : `<span class="mute small">${none}</span>`;
+    $("#stPhrases").innerHTML = `<label class="field">Cụm từ của anh (thêm vào danh sách mặc định)<textarea id="stPhraseText" rows="4" placeholder="Ví dụ:\nTri Khoi Group\nHomePack">${esc(p.custom.join("\n"))}</textarea></label>
+      <div class="row" style="margin-top:8px"><button class="btn" id="stPhraseSave">Lưu danh sách</button></div>
+      <p class="xs mute" style="margin:10px 0 4px">Có sẵn trong app</p><div class="row" style="gap:4px">${chips(p.defaults, "")}</div>
+      <p class="xs mute" style="margin:10px 0 4px">Lấy tự động từ ho-so.md (tên riêng, đoán theo chữ hoa)</p><div class="row" style="gap:4px">${chips(p.profile, "Chưa có ho-so.md.")}</div>`;
+    $("#stPhraseSave").onclick = () => api("/api/phrases", { method: "PUT", json: { text: $("#stPhraseText").value } })
+      .then(r => { $("#stPhraseText").value = r.custom.join("\n"); toast(`Đã lưu ${r.custom.length} cụm từ.`); }).catch(e => toast(e.message, "error"));
+  }).catch(() => {});
+  const showRescore = r => { if ($("#stRescoreMsg")) $("#stRescoreMsg").textContent = r.changed ? `${r.changed} lượt cần tính lại (${r.legacy} lượt cũ chưa có mức lỗi).` : "Tất cả lượt đã theo cách mới."; };
+  api("/api/grammar/rescore").then(showRescore).catch(() => {});
+  $("#stRescore").onclick = async () => {
+    try {
+      const r = await api("/api/grammar/rescore", { method: "POST" });
+      toast(r.changed ? `Đã tính lại ${r.changed} lượt và điểm của ${r.sessions} buổi.` : "Không có lượt nào cần tính lại.");
+      showRescore({ changed: 0, legacy: 0 });
+    } catch (e) { toast(e.message, "error"); }
+  };
   const u = await refreshUsage();
   if (u && $("#stUsage")) {
     const m = u.stt_seconds / 60, ml = u.stt_limit / 60;
@@ -1535,6 +1603,7 @@ document.addEventListener("keydown", e => {
 document.addEventListener("keyup", e => { if (e.code === "Space" && $("#runRoot") && !typing(e)) e.preventDefault(); });  // không để Space bấm luôn nút đang focus
 
 // ============================================================ khởi động
+api("/api/scales").then(x => { SCALES = x; }).catch(() => {});
 renderNav();
 applySide();
 refreshUsage();
