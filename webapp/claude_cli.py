@@ -10,6 +10,15 @@ import tempfile
 from pathlib import Path
 
 WORKDIR = Path(tempfile.gettempdir()) / "vietlinhai-pronounce-claude"  # để Claude không đọc ngữ cảnh repo
+PROFILE_FILE = Path(__file__).resolve().parent.parent / "ho-so.md"  # hồ sơ thật của anh Linh, dùng để viết câu trả lời mẫu
+
+
+def profile_text() -> str:
+    """Đọc mỗi lần chấm để anh sửa ho-so.md là có hiệu lực ngay, không cần khởi động lại app."""
+    try:
+        return PROFILE_FILE.read_text(encoding="utf-8").strip()[:6000]
+    except OSError:
+        return ""
 SYSTEM = "You are a strict JSON generator for an English speaking-practice app. Reply with ONLY one JSON object, no markdown, no prose."
 _sem: asyncio.Semaphore | None = None  # tối đa 2 lệnh claude cùng lúc
 
@@ -112,11 +121,17 @@ async def eval_turn(question: str, answer: str, bad_words: list[dict], known_pat
         for w in bad_words
     ) or "(không có)"
     known = "\n".join(f"- {p['pattern_key']}: {p['pattern']}" for p in known_patterns) or "(sổ còn trống)"
+    profile = profile_text() or "(không có hồ sơ, chỉ dựa vào ý anh vừa nói)"
     prompt = f"""Chấm câu trả lời phỏng vấn tiếng Anh nói của anh Linh (người Việt). Câu trả lời là chữ do Azure nhận dạng giọng nói chép lại, nên bỏ qua chính tả và dấu câu; chỉ chấm ngữ pháp, từ vựng, nội dung.
 
 Câu hỏi: {question}
 Câu trả lời: {answer}
 Từ phát âm kém theo Azure (từ, điểm, âm kém IPA): {bad}
+
+Hồ sơ thật của anh Linh (chỉ dùng các dữ kiện này cho câu trả lời mẫu, không bịa thêm kinh nghiệm hay con số):
+<ho_so>
+{profile}
+</ho_so>
 
 Các cấu trúc đã có trong Sổ cấu trúc câu của anh Linh (pattern_key: công thức):
 {known}
@@ -134,6 +149,7 @@ Trả về đúng một JSON theo schema:
    "examples": ["2 câu ví dụ khác dùng đúng cấu trúc"],
    "severity": "nặng (gây hiểu sai) | vừa | nhẹ (chỉ chưa tự nhiên)"}}],
  "corrected": "cả câu trả lời viết lại tự nhiên kiểu Anh-Mỹ, giữ ý và độ dài gần như cũ",
+ "model_answer": "câu trả lời mẫu hoàn hảo để anh tập nói theo: câu đầu trả lời thẳng câu hỏi; đủ ý mà câu hỏi cần; một ví dụ cụ thể lấy từ hồ sơ thật hoặc từ ý anh vừa nói; câu cuối chốt lại hoặc mời bước tiếp theo. Giọng nói tự nhiên kiểu Anh-Mỹ, ngôi thứ nhất, câu ngắn, từ thông dụng dễ phát âm, 60-110 từ, viết số bằng chữ, không gạch đầu dòng. Ý anh nói sai sự thật so với hồ sơ thì theo hồ sơ.",
  "pron_tips": [{{"word": "từ", "ipa": "/IPA chuẩn Anh-Mỹ/", "tip": "mẹo phát âm cho người Việt, 1 câu"}}],
  "comment": "1-2 câu tiếng Việt về nội dung: thiếu gì, nên thêm ví dụ gì"}}
 Quy tắc mistakes: tối đa 5, chỉ lỗi ngữ pháp hoặc diễn đạt thật, [] nếu không có. Bỏ qua chỗ nghi do Azure nhận dạng sai chữ (từ lạ, vô nghĩa, đồng âm). Cùng một cấu trúc với mục đã có trong sổ thì dùng lại đúng pattern_key cũ, không tạo khoá mới trùng nghĩa.
@@ -144,6 +160,7 @@ pron_tips chọn 1-3 từ sai nặng nhất trong danh sách Azure, [] nếu dan
         _mistakes(d)
         _list(d, "pron_tips", 3)
         d["corrected"] = str(d["corrected"])
+        d["model_answer"] = str(d.get("model_answer") or "").strip()[:1500]
         d["comment"] = str(d.get("comment") or "")
         # giao diện và tổng kết buổi đọc "errors" dạng ngắn
         d["errors"] = [{"wrong": m["original"], "right": m["corrected"], "note": m["explanation_vi"].split(". ")[0]} for m in d["mistakes"]]

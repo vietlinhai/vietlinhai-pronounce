@@ -958,6 +958,28 @@ function badWordsHtml(words) {
   return bad.length ? `<div class="said small"><h4>Từ cần sửa</h4><div class="row">${bad.map(w => `<button class="chip ${cls(w.accuracy)}" data-tts="${esc(w.word)}" data-speed="0.7" title="Bấm để nghe mẫu chậm">
     ${esc(w.word)} ${fmt(w.accuracy)}${w.bad_phonemes.length ? " · " + w.bad_phonemes.map(p => "/" + esc(p.ipa) + "/").join(" ") : ""}</button>`).join("")}</div></div>` : "";
 }
+// Câu trả lời mẫu hoàn hảo (Claude viết dựa trên ho-so.md + ý anh nói): nghe, nghe chậm, mở bài Nhại giọng ở tab mới để tập nói theo
+function modelAnswerHtml(t, retry) {
+  const m = t.claude.model_answer;
+  if (!m) return retry ? `<div class="said"><h4>Câu trả lời mẫu</h4><p class="mute small" style="margin:0 0 8px">Lượt này chấm trước khi có câu trả lời mẫu.</p>
+    <button class="btn btn-sm" data-retry="${t.id}">${ico("sparkle", 16)} Chấm lại để có câu trả lời mẫu</button></div>` : "";
+  return `<div class="said"><h4>Câu trả lời mẫu (tập nói theo)</h4><div class="fix"><p>${esc(m)}</p>
+      <button class="btn btn-sm" data-tts="${esc(m)}" title="Nghe câu trả lời mẫu">${ico("speaker", 16)}</button><button class="btn btn-sm" data-tts="${esc(m)}" data-speed="0.85" title="Nghe chậm">0.85x</button></div>
+    <div class="row" style="margin-top:8px"><button class="btn btn-sm btn-primary" data-practice="${esc(m)}" data-topic="${esc((t.prompt || "").slice(0, 80))}">${ico("mic", 16)} Tập nói câu này</button>
+      <span class="mute small">Mở bài Nhại giọng ở tab mới, buổi phỏng vấn này vẫn giữ nguyên.</span></div></div>`;
+}
+document.addEventListener("click", async e => {  // nút "Tập nói câu này": tạo buổi Nhại giọng từ câu trả lời mẫu, mỗi câu một màn
+  const b = e.target.closest("[data-practice]");
+  if (!b) return;
+  const m = b.dataset.practice;
+  if (!m) return;
+  const tab = window.open("about:blank", "_blank");  // mở ngay trong lúc bấm để trình duyệt không chặn popup
+  try {
+    const { id } = await api("/api/sessions", { method: "POST", json: { mode: "shadow", items: splitSentences(m), topic: "Trả lời mẫu · " + (b.dataset.topic || ""), settings: { whole: false } } });
+    const url = `${location.pathname}#/${MODES.shadow.base}/buoi/${id}/1`;
+    if (tab) tab.location.href = url; else location.hash = url.split("#")[1];
+  } catch (err) { if (tab) tab.close(); toast(err.message, "error"); }
+});
 function claudeBlock(t, retry) {
   const head = `<div class="block-head">${ico("sparkle")}<h3>Ngôn ngữ (Claude)</h3></div>`;
   if (t.status === "too_short") return head + `<p class="mute">Câu quá ngắn nên không gửi Claude chấm.</p>`;
@@ -971,6 +993,7 @@ function claudeBlock(t, retry) {
       : `<div class="alert info">Không có lỗi ngữ pháp đáng kể.</div>`}
     <div class="said"><h4>Câu sửa lại tự nhiên</h4><div class="fix"><p>${esc(c.corrected)}</p>
       <button class="btn btn-sm" data-tts="${esc(c.corrected)}" title="Nghe câu sửa">${ico("speaker", 16)}</button><button class="btn btn-sm" data-tts="${esc(c.corrected)}" data-speed="0.85" title="Nghe chậm">0.85x</button></div></div>
+    ${modelAnswerHtml(t, retry)}
     ${c.comment ? `<div class="said"><h4>Nội dung</h4><p style="margin:0">${esc(c.comment)}</p></div>` : ""}
     ${c.pron_tips.length ? `<div class="said"><h4>Mẹo phát âm</h4><ul class="tight">${c.pron_tips.map(p => `<li><b>${esc(p.word)}</b> ${esc(p.ipa)}: ${esc(p.tip)}</li>`).join("")}</ul></div>` : ""}`;
 }
