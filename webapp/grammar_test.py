@@ -17,6 +17,20 @@ rows, fails = [], []
 since = webapp.db.now()
 
 
+def drop_session(sid):
+    """Xoá buổi thử cùng lỗi nó ghi vào Sổ cấu trúc (grammar_mistakes không tự xoá theo buổi) và file ghi âm; đếm lại số lần mắc."""
+    db = webapp.db
+    for t in db.q("SELECT wav FROM turns WHERE session_id=? AND wav IS NOT NULL", (sid,)):
+        (webapp.ROOT / t["wav"]).unlink(missing_ok=True)
+    pids = [r["pattern_id"] for r in db.q("SELECT DISTINCT pattern_id FROM grammar_mistakes WHERE session_id=?", (sid,))]
+    db.exec_("DELETE FROM grammar_mistakes WHERE session_id=?", (sid,))
+    for pid in pids:
+        db.exec_("UPDATE grammar_patterns SET n_mistakes=(SELECT COUNT(*) FROM grammar_mistakes WHERE pattern_id=?),"
+                 " last_mistake=(SELECT MAX(created) FROM grammar_mistakes WHERE pattern_id=?) WHERE id=?", (pid, pid, pid))
+    db.exec_("DELETE FROM pron_word_events WHERE session_id=?", (sid,))
+    db.exec_("DELETE FROM sessions WHERE id=?", (sid,))
+
+
 def spread(xs):
     return max(xs) - min(xs)
 
@@ -74,7 +88,7 @@ async def main():
                      [c1["content"], c2["content"]], bool(ok)))
         if not ok:
             fails.append(f"Sửa rồi nói lại {k + 1}: {c1.get('corrected')!r} / {c2}")
-        webapp.db.exec_("DELETE FROM sessions WHERE id=?", (sid,))
+        drop_session(sid)
 
     # 5. đường nút "Nói lại câu đã sửa": Azure thật chấm theo câu mẫu, không gọi Claude, ngữ pháp 100, không tính vào điểm buổi
     from starlette.testclient import TestClient
@@ -101,11 +115,7 @@ async def main():
     rep = c.post(f"/api/sessions/{sid}/finish").json()
     assert rep["report"]["n_done"] == 1 and all(x["status"] for x in rep["turns"]), rep["report"]
     assert len(webapp.final_turns(rep["turns"])) == 1 and not any(webapp.is_fix(x) for x in webapp.final_turns(rep["turns"]))
-    for tt in rep["turns"]:
-        if tt["wav"]:
-            (webapp.ROOT / tt["wav"]).unlink(missing_ok=True)
-    webapp.db.exec_("DELETE FROM pron_word_events WHERE session_id=?", (sid,))
-    webapp.db.exec_("DELETE FROM sessions WHERE id=?", (sid,))
+    drop_session(sid)
 
     # 6. danh sách cụm từ: Azure nghe "Claude" khi có và khi không có danh sách (thông tin, không bắt buộc đúng)
     tmp = webapp.ROOT / "data" / "grammar-test.wav"
