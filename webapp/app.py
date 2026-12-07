@@ -732,6 +732,17 @@ async def session_finish(request: Request):
     return JSONResponse(session_full(sid))
 
 
+@handle
+async def finish_old(_r):
+    """Tổng kết các buổi cũ chưa tổng kết: chỉ tính số liệu, không gọi Claude. Giờ kết thúc = lúc nói lượt cuối."""
+    rows = db.q("SELECT s.id, MAX(t.created) AS last FROM sessions s JOIN turns t ON t.session_id=s.id WHERE s.report IS NULL GROUP BY s.id")
+    for r in rows:
+        s = session_full(r["id"])
+        rep = local_report(s, s["turns"]) | {"claude_status": "none"}
+        db.exec_("UPDATE sessions SET report=?, finished=COALESCE(finished, ?) WHERE id=?", (db.js(rep), r["last"], r["id"]))
+    return JSONResponse({"n": len(rows)})
+
+
 # ---------------------------------------------------------------- lịch sử + tiến bộ
 async def sessions_list(request: Request):
     mode = request.query_params.get("mode") or ""
@@ -852,15 +863,15 @@ def wb_next(p: dict, passed: bool, today: dt.date) -> dict:
 
 def wb_practice(t: dict, it: dict) -> dict:
     """Chấm một lần luyện Sổ từ. Mỗi buổi tính một lượt cho mỗi từ: đọc từ đơn đến khi đạt (đọc lại bao nhiêu cũng được),
-    rồi lần ĐẦU đọc câu chứa từ quyết định lượt đó đạt hay không."""
+    rồi lần ĐẦU đọc câu chứa từ quyết định lượt đó đạt hay không. Đọc câu trước mà đạt thì tính luôn cả từ đơn."""
     w = next((x for x in t["azure"]["words"] if norm_word(x["word"]) == it["word"] and x["error_type"] != "Insertion"), {})
     score = w.get("accuracy") or 0
     db.exec_("INSERT INTO pron_word_events(word_id, turn_id, session_id, kind, score, phonemes, text, created) VALUES (?,?,?,?,?,?,?,?)",
              (it["word_id"], t["id"], t["session_id"], it["kind"], score, db.js(w.get("bad_phonemes") or []), it["text"], t["created"]))
     res = {"wb": it["kind"], "word": it["word"], "score": score, "passed": score >= WB_PASS, "phonemes": w.get("phonemes") or []}
     if it["kind"] == "sent":
-        word_ok = db.one("SELECT 1 FROM pron_word_events WHERE session_id=? AND word_id=? AND kind='word' AND score>=?",
-                         (t["session_id"], it["word_id"], WB_PASS))
+        word_ok = res["passed"] or db.one("SELECT 1 FROM pron_word_events WHERE session_id=? AND word_id=? AND kind='word' AND score>=?",
+                                          (t["session_id"], it["word_id"], WB_PASS))
         first = not any((x["claude"] or {}).get("srs") for x in db.q(
             "SELECT claude FROM turns WHERE session_id=? AND q_idx=? AND id<>? AND claude_status='done'", (t["session_id"], t["q_idx"], t["id"])))
         p = db.one("SELECT * FROM pron_words WHERE id=?", (it["word_id"],))
@@ -907,8 +918,10 @@ async def wordbook_practice(request: Request):
     Câu Claude viết trước (câu anh từng nói là chữ Azure chép lại, hay méo khi từ đó bị đọc sai), chưa có thì lấy câu anh từng nói."""
     d = await body_json(request)
     ids = [int(x) for x in d.get("word_ids") or [] if str(x).isdigit()][:30]
-    ws = [w for w in (db.one("SELECT * FROM pron_words WHERE id=?", (i,)) for i in ids) if w] if ids \
-        else words_due(max(1, min(30, int(d.get("count") or 10))))
+    n = max(1, min(30, int(d.get("count") or 10)))
+    ws = [w for w in (db.one("SELECT * FROM pron_words WHERE id=?", (i,)) for i in ids) if w]
+    if not ids or d.get("count"):  # bấm một thẻ: bắt đầu từ từ đó, nối các từ cần luyện khác phía sau cho đủ count
+        ws += [w for w in words_due(n + len(ws)) if w["id"] not in ids][:max(0, n - len(ws))]
     if not ws:
         raise az.FriendlyError("Hôm nay không còn từ nào cần luyện.")
     steps, info = [], {}
@@ -939,9 +952,18 @@ async def home(_r):
     secs = sum(wav_secs(t["wav"]) for t in db.q("SELECT wav FROM turns WHERE created LIKE ?", (today + "%",)))
     last = db.one("SELECT s.id, s.mode, s.topic, s.started, s.items, s.finished, COUNT(t.id) AS n_turns FROM sessions s"
                   " JOIN turns t ON t.session_id=s.id GROUP BY s.id ORDER BY s.started DESC LIMIT 1")
-    if last:
-        last["n_items"] = len(last.pop("items") or [])
+    if last:  # resume = câu đầu tiên chưa nói, để nút Luyện tiếp mở đúng câu đang dở
+        n = last["n_items"] = len(last.pop("items") or [])
+        said = {t["q_idx"] for t in db.q("SELECT q_idx, claude FROM turns WHERE session_id=? AND status<>'dict'", (last["id"],)) if not is_fix(t)}
+        if last["mode"] == "words":  # buổi luyện từ: mỗi từ 2 câu (từ đơn, trong câu); từ đã đọc câu thì coi như xong
+            said = {q for s in said if s % 2 for q in (s - 1, s)}
+        last["resume"] = next((i for i in range(n) if i not in said), max(0, n - 1))
+    done = defaultdict(set)  # hạn mức mỗi ngày: từ / cấu trúc đã tính lượt hôm nay (đạt hay chưa đạt đều tính là đã làm)
+    for e in srs_events():
+        if e["day"] == today:
+            done[e["kind"]].add(e["id"])
     return JSONResponse({
+        "words_done": len(done["word"]), "grammar_done": len(done["pattern"]),
         "streak": streak_of(dt.date.fromisoformat(t["started"][:10]) for t in turns),
         "minutes_today": round(secs / 60, 1),
         "turns_today": sum(1 for t in turns if t["created"].startswith(today)),
@@ -1146,6 +1168,7 @@ routes = [
     Route("/api/sets/{id:int}", sets_item, methods=["PUT", "DELETE"]),
     Route("/api/sessions", session_create, methods=["POST"]),
     Route("/api/sessions", sessions_list, methods=["GET"]),
+    Route("/api/sessions/finish-old", finish_old, methods=["POST"]),
     Route("/api/progress", progress),
     Route("/api/progress/day", progress_day),
     Route("/api/progress/range", progress_range),

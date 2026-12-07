@@ -326,3 +326,70 @@ body.side-min .dock { left: var(--side-w-min) }
 td.pg-turns { background: var(--row-hover); padding: var(--s3) var(--s4) }
 .pg-turn { padding: var(--s2) 0; border-bottom: 1px solid var(--line-2) }
 @media (max-width: 1100px) { .dock-in { padding: 0 var(--s4) } }
+
+/* ---------- điều hướng: nút quay lại ở màn luyện / tổng kết, thẻ vừa luyện được làm nổi bật khi quay về */
+.run-back { gap: 4px; padding: 0 var(--s3) 0 var(--s2); flex: none }
+.run-top .run-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px }
+.run-top .run-title > span { overflow: hidden; text-overflow: ellipsis }
+.back-row { margin-bottom: var(--s3) }
+.hl { animation: hl 2.4s ease-out 1 }
+tr.hl td { background: var(--cyan-soft) }
+.tile.hl, .card.hl, details.hl { box-shadow: 0 0 0 2px var(--cyan) }
+@keyframes hl { 0%, 40% { box-shadow: 0 0 0 3px var(--cyan) } }
+/* buổi luyện từ: 2 bước trong một màn */
+.steps { display: flex; gap: var(--s2); justify-content: center; align-items: center; margin-bottom: var(--s2) }
+.steps .chip { padding: 5px 12px; font-size: 14px }
+.nav-badge.done { background: var(--ok-bg); color: var(--ok-ink) }
+
+/* ---------- trang chủ: kế hoạch hôm nay */
+.home-stats { display: flex; gap: var(--s4); flex-wrap: wrap; font-size: var(--fs-sm); color: var(--ink-2) }
+.home-stats span { display: inline-flex; align-items: center; gap: 6px } .home-stats svg { color: var(--primary) }
+.plan { border-color: var(--cyan); box-shadow: 0 0 0 1px var(--cyan-soft), var(--sh-1) }
+.plan-row { display: flex; align-items: center; gap: var(--s3); padding: var(--s3) 0; border-top: 1px solid var(--line-2) }
+.plan-row > svg { color: var(--primary); flex: none }
+.plan-row .grow { flex: 1; display: grid; grid-template-columns: 1fr auto; gap: 4px var(--s3) }
+.plan-row .grow > span { display: inline-flex; align-items: center; gap: 4px; font-weight: 600; font-variant-numeric: tabular-nums }
+.plan-row .bar { grid-column: 1 / -1; height: 6px }
+
+/* ---------- sổ: bộ lọc một hàng, bảng gọn, phân trang */
+.filters { display: flex; gap: var(--s2); align-items: center; flex-wrap: wrap }
+.filters + .filters { margin-top: var(--s2) }
+.filters select, .filters input { min-height: 36px; padding: 6px 10px; font-size: var(--fs-sm) }
+.filters .grow { flex: 1; min-width: 180px }
+.filters .seg { margin: 0 0 0 auto }
+.filters .seg button { padding: 7px 14px }
+table.compact td { padding: 6px var(--s3) } table.compact th { padding: 6px var(--s3) }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums }
+.nowrap { white-space: nowrap; text-align: right }
+.nowrap .btn + .btn { margin-left: 4px }
+.wb-word { font-size: var(--fs-md) }
+.wb-mean { max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.pager { display: flex; align-items: center; justify-content: center; gap: var(--s3); margin: var(--s2) 0 var(--s4) }
+.note-line { display: flex; align-items: center; gap: var(--s2); padding: var(--s2) var(--s3); margin-bottom: var(--s3); border-radius: var(--r-md);
+  background: var(--surface-2); border: 1px dashed var(--line); font-size: var(--fs-sm); color: var(--ink-2) }
+.note-line .grow { flex: 1 } .note-line .bar { min-width: 120px }
+/* Sổ cấu trúc câu: mỗi cấu trúc một dòng, bấm để mở rộng */
+.glist { padding: var(--s1) var(--s3) }
+.gitem + .gitem { border-top: 1px solid var(--line-2) }
+.gitem summary { display: flex; align-items: center; gap: var(--s2); padding: var(--s2) 0; cursor: pointer; list-style: none }
+.gitem summary::-webkit-details-marker { display: none }
+.gitem summary::before { content: "›"; color: var(--mute); font-weight: 700; width: 12px; transition: transform .15s; flex: none }
+.gitem[open] summary::before { transform: rotate(90deg) }
+.gitem summary:hover .g-pat { color: var(--primary) }
+.g-pat { font-weight: 600; flex: 0 1 auto; min-width: 0; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.g-ex { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2) }
+.g-body { padding: 0 0 var(--s3) 20px }
+.g-group { margin: var(--s4) 0 var(--s2); font-size: var(--fs-md) }
+
+/* ---------- Tiến độ: lịch 3 tháng, ô to */
+.cal3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--s5) }
+.cal3 h4 { font-size: var(--fs-sm); margin-bottom: 6px; color: var(--ink-2) }
+.cal3-g { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px }
+.cal3-wd { font-size: 11px; color: var(--mute); text-align: center }
+.cal3-d { aspect-ratio: 1; max-height: 40px; border: 0; border-radius: 6px; padding: 0; font: 600 12px/1 var(--font); color: var(--ink-2); cursor: pointer }
+.cal3-d:hover { box-shadow: inset 0 0 0 2px var(--ink-2) }
+.cal3-d.sel { box-shadow: inset 0 0 0 2px var(--navy) }
+.cal3-d.today { text-decoration: underline; font-weight: 800; color: var(--ink) }
+.cal3-d:disabled { opacity: .35; cursor: default; box-shadow: none }
+@media (max-width: 900px) { .cal3 { grid-template-columns: 1fr } }
+body:has(.dock) #toasts { bottom: calc(var(--dock-h) + var(--s3)) }  /* màn luyện: toast nằm trên thanh dưới, không che nút */

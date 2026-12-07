@@ -104,9 +104,23 @@ def wordbook_check(c, sid):
         assert "srs" not in say(1, SENTW)["claude"]
         row = next(x for x in c.get("/api/wordbook").json()["words"] if x["word"] == WORD)
         assert row["status"] == "near" and row["n_practice"] == 3 and not row["due"] and row["best_recent"] >= 85, row
-        assert WORD not in [w["word"] for w in c.get("/api/home").json()["words_due"]]
+        h = c.get("/api/home").json()
+        assert WORD not in [w["word"] for w in h["words_due"]] and h["words_done"] >= 1, h
         for t in c.get(f"/api/sessions/{ps}").json()["turns"]:
             (webapp.ROOT / t["wav"]).unlink()
+        webapp.db.exec_("DELETE FROM pron_word_events WHERE session_id=?", (ps,))  # id buổi bị dùng lại sau khi xoá
+        webapp.db.exec_("DELETE FROM sessions WHERE id=?", (ps,))
+        # bấm một thẻ: buổi bắt đầu từ từ đó, nối thêm từ cần luyện khác; đọc câu trước: đạt thì tính luôn, chưa đạt thì chưa tính
+        ps = c.post("/api/wordbook/practice", json={"word_ids": [wid], "count": 3}).json()["id"]
+        wb = c.get(f"/api/sessions/{ps}").json()["settings"]["wb"]
+        assert wb[0]["word_id"] == wid and len(wb) <= 6 and len({x["word_id"] for x in wb}) == len(wb) // 2, wb
+        fake = lambda acc: {"id": None, "session_id": ps, "q_idx": 1, "created": webapp.db.now(),
+                            "azure": {"words": [{"word": WORD, "accuracy": acc, "error_type": "None"}]}}
+        r = webapp.wb_practice(fake(50), wb[1])
+        assert r["need_word"] and "srs" not in r, r
+        r = webapp.wb_practice(fake(95), wb[1])
+        assert not r["need_word"] and r["srs"]["streak"] == 2, r
+        webapp.db.exec_("DELETE FROM pron_word_events WHERE session_id=?", (ps,))
         webapp.db.exec_("DELETE FROM sessions WHERE id=?", (ps,))
     finally:
         webapp.db.exec_("DELETE FROM pron_words WHERE id=?", (wid,))
