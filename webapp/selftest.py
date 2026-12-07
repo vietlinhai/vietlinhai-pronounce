@@ -229,7 +229,7 @@ finally:
     webapp.db.exec_("DELETE FROM sessions WHERE id=?", (_rs,))
 
 c = TestClient(webapp.app)
-for _p in ("/api/progress", "/api/progress/day?date=2026-01-01", "/api/progress/range?kind=week&date=2026-01-01", "/api/progress/range?kind=month", "/api/grammar/backfill"):
+for _p in ("/api/progress/range?unit=week&date=2026-01-01", "/api/progress/range?unit=year", "/api/grammar/backfill"):  # chi tiết: progress_test.py
     assert c.get(_p).status_code == 200, _p
 assert c.get("/").status_code == 200
 assert c.get("/static/app.js").status_code == 200 and c.get("/static/app.css").status_code == 200

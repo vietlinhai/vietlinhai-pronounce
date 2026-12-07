@@ -75,10 +75,11 @@ async def index(_r):
 
 
 async def static(request: Request):
-    name = request.path_params["name"]
-    if name not in ("app.css", "app.js"):
+    root = (HERE / "static").resolve()
+    f = (root / request.path_params["name"]).resolve()
+    if root not in f.parents or f.suffix not in (".css", ".js", ".woff2") or not f.is_file():
         return err("Không thấy file.", 404)
-    return FileResponse(HERE / "static" / name, headers={"Cache-Control": "no-cache"})  # sửa code là trình duyệt lấy bản mới
+    return FileResponse(f, headers={"Cache-Control": "no-cache"})  # sửa code là trình duyệt lấy bản mới
 
 
 async def voices(_r):
@@ -974,7 +975,7 @@ async def home(_r):
     })
 
 
-# ---------------------------------------------------------------- màn Tiến độ: ngày / tuần / tháng
+# ---------------------------------------------------------------- màn Tiến độ: tuần / tháng / quý / năm
 @functools.lru_cache(maxsize=None)
 def wav_secs(rel: str | None) -> float:
     """Độ dài một file ghi âm (file không đổi sau khi ghi nên nhớ lại). File đã bị xoá tay thì tính 0."""
@@ -984,20 +985,6 @@ def wav_secs(rel: str | None) -> float:
         return 0.0
 
 
-def turns_between(a: str, b: str) -> list[dict]:
-    """Mọi lượt nói có created trong [a, b), a và b dạng YYYY-MM-DD."""
-    return db.q("SELECT id, session_id, q_idx, status, pron, claude, claude_status, wav, created FROM turns"
-                " WHERE created>=? AND created<? ORDER BY id", (a, b))
-
-
-def agg(ts: list[dict]) -> dict:
-    """Số phút nói (cộng độ dài file ghi âm), số buổi, số câu, điểm TB phát âm Azure và ngôn ngữ Claude của một nhóm lượt."""
-    ok = [t for t in ts if t["status"] == "ok"]
-    return {"minutes": round(sum(wav_secs(t["wav"]) for t in ts) / 60, 1), "sessions": len({t["session_id"] for t in ts}),
-            "sentences": len({(t["session_id"], t["q_idx"]) for t in ts}), "turns": len(ts),
-            "pron": avg(t["pron"] for t in ok), "lang": avg(lang_score(t) for t in ok)}
-
-
 def parse_day(s: str | None) -> dt.date:
     try:
         return dt.date.fromisoformat(s or "")
@@ -1005,13 +992,19 @@ def parse_day(s: str | None) -> dt.date:
         return dt.date.today()
 
 
+def add_months(d: dt.date, n: int) -> dt.date:
+    y, m = divmod(d.month - 1 + n, 12)
+    return dt.date(d.year + y, m + 1, 1)
+
+
 def period(kind: str, d: dt.date) -> tuple[dt.date, dt.date, dt.date]:
-    """(đầu kỳ, hết kỳ không tính, đầu kỳ trước) của tuần (thứ Hai) hoặc tháng chứa ngày d."""
-    if kind == "month":
-        a = d.replace(day=1)
-        return a, (a + dt.timedelta(days=32)).replace(day=1), (a - dt.timedelta(days=1)).replace(day=1)
-    a = d - dt.timedelta(days=d.weekday())
-    return a, a + dt.timedelta(days=7), a - dt.timedelta(days=7)
+    """(đầu kỳ, hết kỳ không tính, đầu kỳ trước) của tuần (thứ Hai), tháng, quý hoặc năm chứa ngày d."""
+    if kind == "week":
+        a = d - dt.timedelta(days=d.weekday())
+        return a, a + dt.timedelta(days=7), a - dt.timedelta(days=7)
+    k = {"month": 1, "quarter": 3, "year": 12}[kind]
+    a = dt.date(d.year, (d.month - 1) // k * k + 1, 1)
+    return a, add_months(a, k), add_months(a, -k)
 
 
 def srs_events() -> list[dict]:
@@ -1043,107 +1036,113 @@ def longest_streak(days: list[str]) -> int:
     return best
 
 
-async def progress_day(request: Request):
-    """Chi tiết một ngày: số liệu, các buổi, lỗi cấu trúc mới, cấu trúc đã ôn, từ sai mới, từ luyện đạt."""
-    d = parse_day(request.query_params.get("date"))
-    a, b = d.isoformat(), (d + dt.timedelta(days=1)).isoformat()
-    sessions = db.q("SELECT s.id, s.mode, s.topic, s.started, s.report, COUNT(t.id) AS n_turns, AVG(CASE WHEN t.status='ok' THEN t.pron END) AS pron"
-                    " FROM sessions s JOIN turns t ON t.session_id=s.id WHERE t.created>=? AND t.created<? GROUP BY s.id ORDER BY s.started", (a, b))
-    for s in sessions:
-        s["score"] = (s.pop("report") or {}).get("score")
-    ev = [e for e in srs_events() if e["day"] == a]
-    return JSONResponse({
-        "date": a, "stats": agg(turns_between(a, b)), "sessions": sessions,
-        "mistakes": db.q("SELECT m.original, m.corrected, m.topic, m.turn_id, p.id AS pattern_id, p.pattern, p.category,"
-                         " substr(p.created, 1, 10)=? AS is_new FROM grammar_mistakes m JOIN grammar_patterns p ON p.id=m.pattern_id"
-                         " WHERE m.created>=? AND m.created<? ORDER BY m.id", (a, a, b)),
-        "reviews": [e for e in ev if e["kind"] == "pattern"],
-        "new_words": db.q("SELECT id, word, ipa, meaning_vi FROM pron_words WHERE created>=? AND created<? AND status<>'ignored' ORDER BY id", (a, b)),
-        "words_passed": list({e["id"]: e for e in ev if e["kind"] == "word" and e["passed"]}.values()),
-    })
+# Mỗi chế độ luyện thuộc đúng một nhóm kỹ năng (một màu trên biểu đồ). Thêm chế độ mới thì xếp vào đây; selftest kiểm tra đủ mọi chế độ của app.js.
+SKILLS = {"pv": "Phỏng vấn", "gt": "Giao tiếp", "doc": "Đọc to, Nhại giọng, Nghe", "tu": "Luyện sửa lỗi"}
+SKILL_OF = {"script": "pv", "free": "gt", "read": "doc", "shadow": "doc", "listen": "doc", "words": "tu", "pairs": "tu", "review": "tu"}
+SUBSCORES = {"accuracy": "Độ chính xác", "fluency": "Độ trôi chảy", "prosody": "Ngữ điệu", "completeness": "Độ đầy đủ"}
+DOW, DOW_S = ("Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy", "Chủ nhật"), ("T2", "T3", "T4", "T5", "T6", "T7", "CN")
+dm = lambda d: d.strftime("%d/%m")
 
 
-def range_summary(kind: str, d: dt.date) -> dict:
-    """Số liệu một tuần hoặc một tháng, kèm kỳ trước để so sánh."""
+def scored_turns(a: str, b: str) -> list[dict]:
+    """Lượt nói có chấm điểm trong [a, b): bỏ lượt hỏng, quá ngắn, chép chính tả. Giờ là giờ máy lúc ghi (máy anh để giờ Việt Nam)."""
+    return db.q("SELECT t.id, t.session_id, t.pron, t.accuracy, t.fluency, t.prosody, t.completeness, t.claude, t.claude_status, t.created,"
+                " s.mode, s.topic FROM turns t JOIN sessions s ON s.id=t.session_id"
+                " WHERE t.status='ok' AND t.pron IS NOT NULL AND t.created>=? AND t.created<? ORDER BY t.created, t.id", (a, b))
+
+
+def split_units(kind: str, a: dt.date, b: dt.date) -> list[tuple[dt.date, dt.date]]:
+    """Đơn vị của kỳ: từng ngày (tuần, tháng), từng tuần thứ Hai cắt theo kỳ (quý), từng tháng (năm)."""
+    nxt = {"week": lambda x: x + dt.timedelta(days=1), "month": lambda x: x + dt.timedelta(days=1),
+           "quarter": lambda x: x + dt.timedelta(days=7 - x.weekday()), "year": lambda x: add_months(x, 1)}[kind]
+    out, x = [], a
+    while x < b:
+        y = min(nxt(x), b)
+        out.append((x, y))
+        x = y
+    return out
+
+
+def top_of(rows: list[dict], key: str, n: int) -> list[dict]:
+    cnt = Counter((r["id"], r[key]) for r in rows)
+    return [{"id": i, key: k, "n": c} for (i, k), c in cnt.most_common(n)]
+
+
+def unit_summary(ts: list[dict], errs: list[dict], words: list[dict]) -> dict:
+    """Lượt theo nhóm kỹ năng, điểm TB (phát âm theo lượt, ngôn ngữ theo lượt có chấm Claude), số buổi, giờ đầu–cuối, lỗi cấu trúc, từ sai."""
+    mix = Counter(SKILL_OF[t["mode"]] for t in ts)
+    return {"n": len(ts), "mix": {k: mix[k] for k in SKILLS if mix[k]},
+            "pa": avg(t["pron"] for t in ts), "nn": avg(lang_score(t) for t in ts),
+            "sessions": len({t["session_id"] for t in ts}), "days": len({t["created"][:10] for t in ts}),
+            "first": ts[0]["created"][11:16] if ts else None, "last": ts[-1]["created"][11:16] if ts else None,
+            "n_errs": len({e["id"] for e in errs}), "n_words": len({w["id"] for w in words}),
+            "errs": top_of(errs, "pattern", 3), "words": top_of(words, "word", 8)}
+
+
+def by_key(ts: list[dict], key) -> dict:
+    out = defaultdict(list)
+    for t in ts:
+        out[key(t)].append(t)
+    return out
+
+
+def range_report(kind: str, d: dt.date, today: dt.date) -> dict:
     a, b, pa = period(kind, d)
-    ev = srs_events()
-    count = lambda x, y, k: len({e["id"] for e in ev if e["kind"] == k and e["became"] and x <= e["day"] < y})
-
-    def summ(x: str, y: str) -> dict:
-        return {**agg(turns_between(x, y)), "known_new": count(x, y, "pattern"), "mastered_new": count(x, y, "word")}
-
-    by_day = defaultdict(list)
-    for t in turns_between(a.isoformat(), b.isoformat()):
-        by_day[t["created"][:10]].append(t)
-    days = [(a + dt.timedelta(days=i)).isoformat() for i in range((b - a).days)]
     A, B = a.isoformat(), b.isoformat()
+    ts = scored_turns(A, B)
+    errs = db.q("SELECT m.created, p.id, p.pattern FROM grammar_mistakes m JOIN grammar_patterns p ON p.id=m.pattern_id"
+                " WHERE m.created>=? AND m.created<? ORDER BY m.id", (A, B))
+    words = db.q("SELECT e.created, w.id, w.word FROM pron_word_events e JOIN pron_words w ON w.id=e.word_id"
+                 " WHERE e.kind='error' AND w.status<>'ignored' AND e.created>=? AND e.created<? ORDER BY e.id", (A, B))
+    units = []
+    for x, y in split_units(kind, a, b):
+        X, Y = x.isoformat(), y.isoformat()
+        inside = lambda r: X <= r["created"] < Y
+        u_ts = [t for t in ts if inside(t)]
+        u = {"start": X, "end": Y, "future": x > today, "today": x <= today < y,
+             **unit_summary(u_ts, [e for e in errs if inside(e)], [w for w in words if inside(w)])}
+        if kind in ("week", "month"):
+            u.update(lab=f"{DOW_S[x.weekday()]} · {x.day}/{x.month}" if kind == "week" else str(x.day),
+                     title=f"{DOW[x.weekday()]}, {x.day}/{x.month}", big=x.day)
+            u["rows"] = [{"id": sid, "mode": s[0]["mode"], "skill": SKILL_OF[s[0]["mode"]], "topic": s[0]["topic"], "time": s[0]["created"][11:16],
+                          "n": len(s), "pa": avg(t["pron"] for t in s), "nn": avg(lang_score(t) for t in s)}
+                         for sid, s in by_key(u_ts, lambda t: t["session_id"]).items()]
+        else:
+            last = y - dt.timedelta(days=1)
+            if kind == "quarter":
+                w = x.isocalendar()[1]
+                u.update(lab=f"T{w}", title=f"Tuần {w} · {dm(x)} – {dm(last)}", big=w)
+            else:
+                u.update(lab=f"Th{x.month}", title=f"Tháng {x.month} · {dm(x)} – {dm(last)}", big=x.month)
+            u["rows"] = []
+            for day, s in by_key(u_ts, lambda t: t["created"][:10]).items():
+                dd, mix = dt.date.fromisoformat(day), Counter(SKILL_OF[t["mode"]] for t in s)
+                u["rows"].append({"date": day, "lab": f"{DOW_S[dd.weekday()]} {dd.day}/{dd.month}", "skill": mix.most_common(1)[0][0], "n": len(s),
+                                  "sessions": [{"mode": g[0]["mode"], "topic": g[0]["topic"]} for g in by_key(s, lambda t: t["session_id"]).values()],
+                                  "pa": avg(t["pron"] for t in s), "nn": avg(lang_score(t) for t in s)})
+        units.append(u)
+    prev = scored_turns(pa.isoformat(), A)
+    days_on = sorted({t["created"][:10] for t in ts})
+    subs = [(v, SUBSCORES[k]) for k in SUBSCORES if (v := avg(t[k] for t in ts)) is not None]
+    week_no = a.isocalendar()[1]
+    label = {"week": f"Tuần {week_no} · {dm(a)} – {dm(b - dt.timedelta(days=1))}", "month": f"Tháng {a.month} / {a.year}",
+             "quarter": f"Quý {(a.month - 1) // 3 + 1} / {a.year}", "year": f"Năm {a.year}"}[kind]
     return {
-        "kind": kind, "start": A, "end": B, "cur": summ(A, B), "prev": summ(pa.isoformat(), A),
-        "days": [{"date": x, **agg(by_day[x])} for x in days],
-        "top_grammar": db.q("SELECT p.id, p.pattern, p.category, COUNT(*) AS n FROM grammar_mistakes m JOIN grammar_patterns p ON p.id=m.pattern_id"
-                            " WHERE m.created>=? AND m.created<? GROUP BY p.id ORDER BY n DESC, p.pattern LIMIT 5", (A, B)),
-        "top_words": db.q("SELECT w.id, w.word, w.ipa, COUNT(*) AS n, AVG(e.score) AS score FROM pron_word_events e JOIN pron_words w ON w.id=e.word_id"
-                          " WHERE e.kind='error' AND w.status<>'ignored' AND e.created>=? AND e.created<? GROUP BY w.id ORDER BY n DESC, w.word LIMIT 5", (A, B)),
-        "note": db.one("SELECT text, created FROM week_notes WHERE week=?", (A,)) if kind == "week" else None,
+        "unit": kind, "date": A, "end": B, "label": label, "today": today.isoformat(), "skills": SKILLS,
+        "prev_date": pa.isoformat(), "next_date": B, "has_next": b <= today,
+        "has_prev": bool(db.one("SELECT 1 FROM turns WHERE status='ok' AND pron IS NOT NULL AND created<? LIMIT 1", (A,))),
+        "total": unit_summary(ts, errs, words), "units": units,
+        "kpi": {"days": len(days_on), "span_days": (b - a).days, "streak": longest_streak(days_on), "prev_n": len(prev),
+                "prev_nn": avg(lang_score(t) for t in prev), "weak": {"name": min(subs)[1], "v": min(subs)[0]} if subs else None},
     }
 
 
 async def progress_range(request: Request):
-    kind = request.query_params.get("kind")
-    if kind not in ("week", "month"):
+    """Màn Tiến độ: một tuần, tháng, quý hoặc năm chứa ngày date, chia theo ngày / tuần / tháng."""
+    kind = request.query_params.get("unit")
+    if kind not in ("week", "month", "quarter", "year"):
         return err("Kỳ không hợp lệ.")
-    return JSONResponse(range_summary(kind, parse_day(request.query_params.get("date"))))
-
-
-@handle
-async def week_note(request: Request):
-    """Claude viết nhận xét tuần; lưu theo tuần, bấm lại thì viết lại."""
-    r = range_summary("week", parse_day(str((await body_json(request)).get("date"))))
-    if not r["cur"]["turns"]:
-        raise az.FriendlyError("Tuần này chưa có lượt nói nào để nhận xét.")
-    stats = {"this_week": r["cur"], "last_week": r["prev"], "top_grammar": [f"{g['pattern']} ({g['n']} lần)" for g in r["top_grammar"]],
-             "top_words": [f"{w['word']} ({w['n']} lần)" for w in r["top_words"]],
-             "days": [{k: x[k] for k in ("date", "minutes", "pron", "lang")} for x in r["days"] if x["turns"]]}
-    try:
-        text = await cc.week_note(stats)
-    except cc.ClaudeError as e:
-        raise az.FriendlyError(f"Claude chưa viết được nhận xét: {e} Bấm lại để thử.") from None
-    db.exec_("INSERT INTO week_notes(week, text, created) VALUES (?,?,?) ON CONFLICT(week) DO UPDATE SET text=excluded.text, created=excluded.created",
-             (r["start"], text, db.now()))
-    return JSONResponse({"text": text, "created": db.now()})
-
-
-async def progress(_r):
-    """Tổng quan dài hạn + số liệu từng ngày cho lịch luyện tập."""
-    turns = ok_turns()
-    by_day, by_week = defaultdict(list), defaultdict(list)
-    for t in turns_between("0", "9"):
-        d = dt.date.fromisoformat(t["created"][:10])
-        by_day[d.isoformat()].append(t)
-        by_week[(d - dt.timedelta(days=d.weekday())).isoformat()].append(t)
-    gs = {r["status"]: r["n"] for r in db.q("SELECT status, COUNT(*) AS n FROM grammar_patterns GROUP BY status")}
-    ws = {r["status"]: r["n"] for r in db.q("SELECT status, COUNT(*) AS n FROM pron_words GROUP BY status")}
-
-    # Âm sai: so tỉ lệ (lần sai / 100 từ) nửa cũ với nửa mới của lịch sử để biết đang giảm hay tăng.
-    half = len(turns) // 2
-    parts = (turns[:half], turns[half:]) if half else ([], turns)
-    rates = []
-    for part in parts:
-        n_words = sum(len((t["azure"] or {}).get("words", [])) for t in part) or 1
-        rates.append({p["ipa"]: p["count"] * 100 / n_words for p in phoneme_errors(part, 999)})
-    phonemes = [{**p, "old_rate": round(rates[0].get(p["ipa"], 0), 2) if half else None, "new_rate": round(rates[1].get(p["ipa"], 0), 2)}
-                for p in phoneme_errors(turns, 15)]
-
-    days = {d: agg(ts) for d, ts in sorted(by_day.items())}
-    return JSONResponse({
-        "today": dt.date.today().isoformat(), "days": days,
-        "weeks": [{"date": w, **agg(ts)} for w, ts in sorted(by_week.items())],
-        "streak": streak_of(dt.date.fromisoformat(d) for d in days), "longest_streak": longest_streak(list(days)),
-        "minutes": round(sum(x["minutes"] for x in days.values()), 1), "sessions": len({t["session_id"] for t in turns}),
-        "grammar": {"known": gs.get("known", 0), "learning": gs.get("new", 0) + gs.get("learning", 0)},
-        "words": {"mastered": ws.get("mastered", 0), "learning": ws.get("learning", 0) + ws.get("near", 0)},
-        "phonemes": phonemes, "weak_words": weak_words(turns, 15),
-    })
+    return JSONResponse(range_report(kind, parse_day(request.query_params.get("date")), dt.date.today()))
 
 
 async def recording(request: Request):
@@ -1169,10 +1168,7 @@ routes = [
     Route("/api/sessions", session_create, methods=["POST"]),
     Route("/api/sessions", sessions_list, methods=["GET"]),
     Route("/api/sessions/finish-old", finish_old, methods=["POST"]),
-    Route("/api/progress", progress),
-    Route("/api/progress/day", progress_day),
     Route("/api/progress/range", progress_range),
-    Route("/api/progress/week-note", week_note, methods=["POST"]),
     Route("/api/home", home),
     Route("/api/wordbook", wordbook_list),
     Route("/api/wordbook/practice", wordbook_practice, methods=["POST"]),
@@ -1192,7 +1188,7 @@ routes = [
     Route("/api/grammar/rescore", grammar_rescore, methods=["GET", "POST"]),
     Route("/api/scales", scales),
     Route("/api/phrases", phrases, methods=["GET", "PUT"]),
-    Route("/static/{name}", static),
+    Route("/static/{name:path}", static),
 ]
 app = Starlette(routes=routes)
 
