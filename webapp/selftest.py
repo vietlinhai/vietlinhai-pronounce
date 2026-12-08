@@ -18,6 +18,33 @@ pf = az.prosody_feedback([{**W("hi"), "prosody": ["Monotone"]}, {**W("there"), "
                          [(0, 30_000_000), (30_000_000, 60_000_000)])  # 2 từ trong 6 giây
 assert pf["monotone"] and pf["unexpected_break"] == ["there"] and pf["long_pauses"] == ["there"] and pf["wpm"] == 20, pf
 
+# Luyện từ, chấm tách: cắt wav đúng mốc có đệm 0,15 giây, kẹp trong đầu/cuối file; giữ 16 kHz mono.
+import struct, tempfile, wave
+from pathlib import Path
+with tempfile.TemporaryDirectory() as _d:
+    _src, _dst = Path(_d) / "src.wav", Path(_d) / "dst.wav"
+    with wave.open(str(_src), "wb") as _w:  # 2 giây, mẫu thứ i có giá trị i % 30000 để soát đúng chỗ cắt
+        _w.setnchannels(1); _w.setsampwidth(2); _w.setframerate(16000)
+        _w.writeframes(b"".join(struct.pack("<h", i % 30000) for i in range(32000)))
+    def _cut(off, dur):
+        az.cut_wav(_src, _dst, off - webapp.WB_PAD, off + dur + webapp.WB_PAD)
+        with wave.open(str(_dst), "rb") as _r:
+            assert (_r.getframerate(), _r.getnchannels(), _r.getsampwidth()) == (16000, 1, 2)
+            fr = _r.readframes(_r.getnframes())
+        return struct.unpack("<h", fr[:2])[0], len(fr) // 2
+    assert _cut(1.0, 0.5) == (13600, 12800), _cut(1.0, 0.5)    # 0,85 -> 1,65 giây
+    assert _cut(0.05, 0.3) == (0, 8000), _cut(0.05, 0.3)       # đầu file: không âm
+    assert _cut(1.8, 0.5) == (26400, 5600), _cut(1.8, 0.5)  # 1,65 giây -> cuối file (2 giây), không vượt
+# Luật đạt bước 2: trong câu >= 85; hoặc flat VÀ tách >= 85. Không flat thì điểm tách không tính.
+assert webapp.wb_pass(85, False, None) == "sent"
+assert webapp.wb_pass(57, True, 92) == "clip"
+assert webapp.wb_pass(57, True, 70) is None
+assert webapp.wb_pass(57, False, 92) is None
+assert webapp.wb_flat([{"score": 57}, {"score": 57}, {"score": 57}]) and not webapp.wb_flat([{"score": 57}, {"score": 90}])
+# Dữ liệu cũ không có offset: bỏ chấm tách, không lỗi, không gọi Azure.
+assert webapp.wb_clip({"id": 1, "wav": "x.wav"}, {"word": "curious", "accuracy": 50}, "curious") is None
+assert webapp.wb_clip({"id": 1, "wav": "x.wav"}, {"word": "curious", "accuracy": 50, "offset": None, "duration": None}, "curious") is None
+
 # Nói lại một câu: tổng buổi lấy lần điểm cao nhất, không phải lần cuối.
 T = lambda i, q, pron, st="ok": {"id": i, "q_idx": q, "pron": pron, "status": st, "claude_status": "none"}
 assert [t["id"] for t in webapp.final_turns([T(1, 0, 70), T(2, 0, 90), T(3, 0, 60), T(4, 1, None, "too_short"), T(5, 1, 50)])] == [2, 5]

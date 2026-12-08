@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS pron_words (
 CREATE TABLE IF NOT EXISTS pron_word_events (
   id INTEGER PRIMARY KEY, word_id INTEGER NOT NULL REFERENCES pron_words(id) ON DELETE CASCADE,
   turn_id INTEGER REFERENCES turns(id) ON DELETE SET NULL, session_id INTEGER, kind TEXT NOT NULL, score REAL,
-  phonemes TEXT, text TEXT, created TEXT NOT NULL);
+  phonemes TEXT, text TEXT, created TEXT NOT NULL, clip_score REAL);
 CREATE INDEX IF NOT EXISTS pwe_word ON pron_word_events(word_id);
 -- Nhận xét tuần của Claude (màn Tiến độ), khoá là ngày thứ Hai đầu tuần; tạo khi bấm nút, lưu để không gọi lại
 CREATE TABLE IF NOT EXISTS week_notes (week TEXT PRIMARY KEY, text TEXT NOT NULL, created TEXT NOT NULL);
@@ -72,6 +72,8 @@ def init() -> None:
     DATA.mkdir(exist_ok=True)
     with connect() as con:
         con.executescript(SCHEMA)
+        if "clip_score" not in {r[1] for r in con.execute("PRAGMA table_info(pron_word_events)")}:  # DB cũ: thêm cột điểm chấm tách
+            con.execute("ALTER TABLE pron_word_events ADD COLUMN clip_score REAL")
         if con.execute("SELECT COUNT(*) FROM question_sets").fetchone()[0] == 0:
             md = ROOT / "cau-hoi-phong-van.md"
             qs = parse_md_questions(md.read_text(encoding="utf-8")) if md.exists() else []

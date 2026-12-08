@@ -133,6 +133,20 @@ def wav_seconds(path: Path) -> float:
         return w.getnframes() / float(w.getframerate() or 1)
 
 
+def cut_wav(src: Path, dst: Path, start: float, end: float) -> None:
+    """Cắt đoạn [start, end] giây của file wav (kẹp trong đầu và cuối file), giữ nguyên định dạng (16 kHz mono)."""
+    with wave.open(str(src), "rb") as r:
+        params, rate, n = r.getparams(), r.getframerate(), r.getnframes()
+        a, b = max(0, int(start * rate)), min(n, int(round(end * rate)))
+        if b <= a:
+            raise ValueError(f"đoạn cắt rỗng ({start:.2f}-{end:.2f} giây, file dài {n / rate:.2f} giây)")
+        r.setpos(a)
+        frames = r.readframes(b - a)
+    with wave.open(str(dst), "wb") as w:
+        w.setparams(params)
+        w.writeframes(frames)
+
+
 def _run_assessment(wav_path: Path, reference_text: str, use_prosody: bool):
     scripted = bool(reference_text.strip())
     cfg = _speech_config()
@@ -220,6 +234,7 @@ def _summarize(segments: list[dict], reference_text: str, prosody_on: bool) -> d
             flags = [e for e in (brk.get("ErrorTypes") or []) + (inton.get("ErrorTypes") or []) if e and e != "None"]
             if w.get("Offset") is not None:
                 spans.append((w["Offset"], w["Offset"] + w.get("Duration", 0)))
+            omit = wpa.get("ErrorType") == "Omission" or w.get("Offset") is None  # từ bỏ sót không có mốc thời gian thật
             words.append(
                 {
                     "word": w.get("Word"),
@@ -230,6 +245,8 @@ def _summarize(segments: list[dict], reference_text: str, prosody_on: bool) -> d
                     "prosody": flags,  # UnexpectedBreak / MissingBreak / Monotone
                     "pause": round(brk.get("BreakLength", 0) / 1e7, 2),  # giây im trước từ này
                     "confidence": w.get("Confidence", nb_conf),  # độ tin cậy nhận dạng (nếu Azure trả); thấp = nghi nghe nhầm
+                    "offset": None if omit else round(w["Offset"] / 1e7, 3),  # giây tính từ đầu file wav
+                    "duration": None if omit else round(w.get("Duration", 0) / 1e7, 3),
                 }
             )
 

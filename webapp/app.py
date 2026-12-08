@@ -7,6 +7,8 @@ import difflib
 import functools
 import hashlib
 import io
+import logging
+import tempfile
 import wave
 from pathlib import Path
 
@@ -239,7 +241,8 @@ async def assess(request: Request):
     if fix:  # câu mẫu đã đúng ngữ pháp nên ngữ pháp mặc định 100; chỉ chấm phát âm, trôi chảy, đầy đủ
         db.exec_("UPDATE turns SET claude=?, claude_status='done' WHERE id=?", (db.js(fix_result(fix, t)), tid))
     elif wb:
-        db.exec_("UPDATE turns SET claude=?, claude_status='done' WHERE id=?", (db.js(wb_practice(t, wb[q_idx])), tid))
+        res_wb = await asyncio.to_thread(wb_practice, t, wb[q_idx])  # có thể chấm Azure lần hai (đoạn tách) nên chạy ngoài vòng sự kiện
+        db.exec_("UPDATE turns SET claude=?, claude_status='done' WHERE id=?", (db.js(res_wb), tid))
     elif record_word_errors(t):
         spawn(lookup_words())
     return JSONResponse(db.one("SELECT * FROM turns WHERE id=?", (tid,)))
@@ -781,6 +784,7 @@ def ok_turns() -> list[dict]:
 # ---------------------------------------------------------------- Sổ từ phát âm
 WB_ACC = 70  # nói sai = độ chính xác dưới 70 hoặc Azure báo Mispronunciation
 WB_PASS = 85  # luyện: từ đơn và từ trong câu đều từ 85 mới tính đạt
+WB_PAD = 0.15  # giây đệm hai đầu khi tách đoạn từ trong câu để chấm lại
 WB_STREAK = 3  # đạt 3 lượt liên tiếp, ở ít nhất 2 ngày khác nhau -> Đã đúng
 WB_SKIP = {"the", "and", "uhm", "umm", "hmm", "erm", "huh", "yeah", "okay"}  # cộng mọi từ dưới 3 chữ cái (a, an, um, uh...)
 SENT_RE = re.compile(r"(?<=[.!?])\s+")
@@ -862,14 +866,59 @@ def wb_next(p: dict, passed: bool, today: dt.date) -> dict:
     return {"streak": streak, "streak_day": first, "status": "mastered" if streak >= WB_STREAK and first < d else "near", "last_pass_day": d}
 
 
+def wb_flat(phs: list[dict] | None) -> bool:
+    """Azure không tách được từng âm: mọi âm của từ có cùng một điểm (thường đúng bằng điểm cả từ)."""
+    sc = [p.get("score") for p in phs or []]
+    return len(sc) >= 2 and None not in sc and len(set(sc)) == 1
+
+
+def wb_pass(score: float, flat: bool, clip_score: float | None) -> str | None:
+    """Luật đạt (cả bước 1 và bước 2), không có luật nào khác:
+    - điểm trong câu (hoặc từ đơn) >= WB_PASS -> "sent";
+    - HOẶC trong câu bị flat (Azure chỉ cho điểm cả từ) VÀ chấm tách riêng đoạn đó >= WB_PASS -> "clip".
+    Không flat thì Azure đã chấm được từng âm trong câu, điểm tách cao cũng không tính."""
+    if score >= WB_PASS:
+        return "sent"
+    if flat and clip_score is not None and clip_score >= WB_PASS:
+        return "clip"
+    return None
+
+
+def wb_clip(t: dict, w: dict, word: str) -> dict | None:
+    """Tách đoạn wav của từ trong câu (đệm WB_PAD hai đầu) rồi chấm lại riêng từ đó.
+    None = lượt cũ không có mốc thời gian: bỏ qua. Lỗi khi cắt hoặc chấm: ghi log, trả clip_error để màn hình báo."""
+    if w.get("offset") is None or not w.get("duration") or not t.get("wav"):
+        return None
+    try:
+        with tempfile.TemporaryDirectory() as d:  # chấm xong là xoá
+            clip = Path(d) / "clip.wav"
+            az.cut_wav(ROOT / t["wav"], clip, w["offset"] - WB_PAD, w["offset"] + w["duration"] + WB_PAD)
+            r = az.assess(clip, word, lambda s: db.add_usage(stt_seconds=s))
+        cw = next((x for x in r["words"] if norm_word(x["word"]) == word and x["error_type"] not in ("Insertion", "Omission")), None)
+        if not cw or cw.get("accuracy") is None:
+            raise az.FriendlyError("Azure không nghe thấy từ trong đoạn tách.")
+        return {"clip_score": cw["accuracy"], "clip_phonemes": cw.get("phonemes") or []}
+    except Exception as e:
+        logging.getLogger("wordbook").warning("chấm tách lượt %s từ %r lỗi: %r", t.get("id"), word, e)
+        return {"clip_score": None, "clip_error": str(e) or type(e).__name__}
+
+
 def wb_practice(t: dict, it: dict) -> dict:
     """Chấm một lần luyện Sổ từ. Mỗi buổi tính một lượt cho mỗi từ: đọc từ đơn đến khi đạt (đọc lại bao nhiêu cũng được),
     rồi lần ĐẦU đọc câu chứa từ quyết định lượt đó đạt hay không. Đọc câu trước mà đạt thì tính luôn cả từ đơn."""
     w = next((x for x in t["azure"]["words"] if norm_word(x["word"]) == it["word"] and x["error_type"] != "Insertion"), {})
     score = w.get("accuracy") or 0
-    db.exec_("INSERT INTO pron_word_events(word_id, turn_id, session_id, kind, score, phonemes, text, created) VALUES (?,?,?,?,?,?,?,?)",
-             (it["word_id"], t["id"], t["session_id"], it["kind"], score, db.js(w.get("bad_phonemes") or []), it["text"], t["created"]))
-    res = {"wb": it["kind"], "word": it["word"], "score": score, "passed": score >= WB_PASS, "phonemes": w.get("phonemes") or []}
+    res = {"wb": it["kind"], "word": it["word"], "score": score, "phonemes": w.get("phonemes") or []}
+    if it["kind"] == "sent":
+        res["flat"] = wb_flat(res["phonemes"])
+        if score < WB_PASS and (clip := wb_clip(t, w, it["word"])):
+            res.update(clip)
+    by = wb_pass(score, res.get("flat", False), res.get("clip_score"))
+    res["passed"] = bool(by)
+    if by == "clip":
+        res["passed_by"] = "clip"
+    db.exec_("INSERT INTO pron_word_events(word_id, turn_id, session_id, kind, score, phonemes, text, created, clip_score) VALUES (?,?,?,?,?,?,?,?,?)",
+             (it["word_id"], t["id"], t["session_id"], it["kind"], score, db.js(w.get("bad_phonemes") or []), it["text"], t["created"], res.get("clip_score")))
     if it["kind"] == "sent":
         word_ok = res["passed"] or db.one("SELECT 1 FROM pron_word_events WHERE session_id=? AND word_id=? AND kind='word' AND score>=?",
                                           (t["session_id"], it["word_id"], WB_PASS))

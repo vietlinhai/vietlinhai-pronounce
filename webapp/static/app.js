@@ -665,9 +665,10 @@ function wbHint(it) {
     ${inf.bad?.length ? `<p class="small mute" style="margin:8px 0 0">Âm anh hay sai ở từ này: ${inf.bad.map(x => "<b>/" + esc(x) + "/</b>").join(" ")}</p>` : ""}`;
 }
 function wbBlock(t) {
-  const c = t.claude, phs = c.phonemes || [];
+  const c = t.claude, fromClip = c.flat && c.clip_phonemes?.length, phs = (fromClip ? c.clip_phonemes : c.phonemes) || [];
   const head = `<div class="block-head">${ico("target")}<h3>${c.wb === "word" ? "Từ đơn" : "Từ trong câu"}: ${esc(c.word)}</h3></div>`;
-  const notes = phs.filter(p => (p.score ?? 100) < 60).map(p => `<li><b>/${esc(p.ipa)}/</b> ${fmt(p.score)} điểm: ${p.heard
+  const flat = phs.length > 1 && phs.every(p => p.score === phs[0].score);  // Azure chỉ chấm cả từ, không tách được âm nào sai
+  const notes = flat ? [] : phs.filter(p => (p.score ?? 100) < 60).map(p => `<li><b>/${esc(p.ipa)}/</b> ${fmt(p.score)} điểm: ${p.heard
     ? `anh đọc giống <b>/${esc(p.heard)}/</b>, cần đọc <b>/${esc(p.ipa)}/</b>` : "đọc chưa rõ âm này"}</li>`);
   const s = c.srs;
   const st = c.wb === "word" ? (c.passed ? `<b>Đạt</b> (từ 85). Bấm <kbd>R</kbd> đọc lại, hoặc <kbd>→</kbd> sang bước 2: đọc từ này trong câu.` : "Chưa đạt (cần từ 85). Nghe mẫu rồi bấm <kbd>R</kbd> đọc lại.")
@@ -678,8 +679,13 @@ function wbBlock(t) {
     : "Chưa đạt: chuỗi đạt về 0. Bấm <kbd>R</kbd> đọc lại cho quen, hoặc <kbd>→</kbd> sang từ sau.";
   return head + `<div class="score-line">${ring(c.score)}<div>${phs.length ? `<div class="words" style="font-size:22px">${phs.map(p =>
       `<span class="w ${cls(p.score)}" data-tip="${esc(`/${p.ipa}/ ${fmt(p.score)} điểm` + (p.heard ? `\nNghe giống /${p.heard}/` : ""))}">${esc(p.ipa)}</span>`).join("")}</div>
-      <p class="small mute" style="margin:6px 0 0">Từng âm của từ (IPA), rê chuột xem điểm</p>` : `<p class="mute">Azure không nghe thấy từ này.</p>`}</div></div>
-    ${notes.length ? `<div class="said"><h4>Âm cần sửa</h4><ul class="tight">${notes.join("")}</ul></div>` : ""}
+      <p class="small mute" style="margin:6px 0 0">Từng âm của từ (IPA)${fromClip ? ", lấy từ lần chấm tách riêng" : ""}, rê chuột xem điểm</p>` : `<p class="mute">Azure không nghe thấy từ này.</p>`}</div></div>
+    ${c.clip_score != null || c.clip_error ? `<div class="said"><h4>Trong câu: ${fmt(c.score)} · Tách riêng đoạn anh nói: ${c.clip_score != null ? fmt(c.clip_score) : "không chấm lại được"}</h4>
+      <p class="small mute" style="margin:4px 0 0">${c.passed_by === "clip" ? "Đạt nhờ chấm tách: trong câu Azure chỉ cho điểm cả từ, không chấm được từng âm."
+        : c.clip_score == null ? esc(c.clip_error) : c.clip_score < 85 ? "Cả hai cách chấm đều thấp, nghe So sánh để tìm chỗ khác."
+        : "Trong câu Azure vẫn chấm được từng âm nên lấy điểm trong câu."}</p></div>` : ""}
+    ${flat && (c.score ?? 100) < 85 ? `<div class="said"><h4>Âm cần sửa</h4><p style="margin:0">Lần này Azure chỉ cho điểm <b>cả từ</b> (${fmt(c.score)}): các âm đều cùng một điểm nên <b>không chỉ ra được âm nào sai</b>. Bấm “So sánh” để nghe giọng mẫu rồi giọng anh.</p></div>`
+      : notes.length ? `<div class="said"><h4>Âm cần sửa</h4><ul class="tight">${notes.join("")}</ul></div>` : ""}
     <div class="alert ${c.passed ? "info" : "warn"}">${st}</div>`;
 }
 
@@ -801,7 +807,6 @@ function renderRun() {
     </div>
     <button class="mic" id="dMic" aria-label="Bắt đầu nói">${ico("mic", 28)}</button>
     <div class="dock-right">
-      <button class="btn${wb ? "" : " hidden"}" id="dModel" aria-label="Nghe mẫu" data-tip="Nghe mẫu (M)">${ico("speaker", 16)}<span class="lbl">Nghe mẫu</span></button>
       <button class="btn" id="dMine" aria-label="Nghe lại tôi nói" data-tip="Nghe lại tôi nói">${ico("play", 16)}<span class="lbl">Nghe lại tôi nói</span></button>
       <button class="btn" id="dNext" aria-label="Câu sau" data-tip="Câu sau (→)"><span class="lbl">Câu sau</span>${ico("right", 18)}</button>
       <button class="btn btn-ghost" id="dEnd" aria-label="Kết thúc buổi" data-tip="Kết thúc buổi">${ico("flag", 18)}<span class="lbl">Kết thúc buổi</span></button>
@@ -812,7 +817,6 @@ function renderRun() {
     $("#dAgain .lbl").textContent = "Đọc lại"; $("#dAgain").dataset.tip = "Đọc lại (R)"; $("#dAgain").setAttribute("aria-label", "Đọc lại");
     $("#dPrev .lbl").textContent = "Từ trước"; $("#dPrev").dataset.tip = "Từ trước (←)"; $("#dPrev").setAttribute("aria-label", "Từ trước");
     $("#dMine .lbl").textContent = "Nghe lại tôi đọc"; $("#dMine").dataset.tip = "Nghe lại tôi đọc (P)"; $("#dMine").setAttribute("aria-label", "Nghe lại tôi đọc");
-    $("#dModel").onclick = () => playTTS(S.items[S.idx]);
     $("#qSteps").onclick = e => { const b = e.target.closest("[data-step]"); if (b) goTo(+b.dataset.step); };
   }
   $("#runBack").onclick = exitRun;
@@ -950,7 +954,6 @@ function renderDock() {
   $("#dPrev").disabled = rec || (wb ? wbW() === 0 : S.idx === 0);
   $("#dAgain").disabled = rec || !!S.phase || !ts.length;
   $("#dMine").disabled = rec || !t?.wav;
-  $("#dModel").disabled = rec;
   $("#dNext").disabled = rec || S.waitFollow;
   const nextLbl = last ? "Tổng kết" : wb ? (S.idx % 2 ? "Từ sau" : "Bước 2") : "Câu sau";
   $("#dNext").classList.toggle("btn-primary", wb && wbStepDone(S.idx));  // đạt bước này: nút sang tiếp nổi bật
@@ -1787,7 +1790,7 @@ document.addEventListener("keydown", e => {
   else if (e.key === "ArrowRight") { e.preventDefault(); goNext(); }
   else if (e.key === "r" || e.key === "R") { if (!Rec.active && (S.turns[S.idx] || []).length) doRecord(); }
   else if (e.key === "p" || e.key === "P") $("#dMine").click();  // nút tắt thì click() không chạy
-  else if ((e.key === "m" || e.key === "M") && isWB()) $("#dModel").click();
+  else if ((e.key === "m" || e.key === "M") && isWB()) $("#qListen").click();  // M = nút Nghe mẫu ở trên chữ
 });
 document.addEventListener("keyup", e => { if (e.code === "Space" && $("#runRoot") && !typing(e)) e.preventDefault(); });  // không để Space bấm luôn nút đang focus
 
