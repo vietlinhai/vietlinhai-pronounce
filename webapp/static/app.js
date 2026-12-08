@@ -301,7 +301,6 @@ function highlightBack(b) {
 function stopRun() {
   if (Rec.active) Rec.cancel = true;
   Player.stop();
-  S.autoMsg = null;
 }
 // Thoát buổi mà có lượt nói mới thì tự tổng kết: số liệu tính ngay, nhận xét Claude chạy nền (dữ liệu từng lượt đã lưu sẵn)
 const autoFinish = id => api(`/api/sessions/${id}/finish`, { method: "POST" }).catch(() => {});
@@ -623,7 +622,7 @@ async function renderWordbook() {
 }
 
 // Buổi luyện từ: chạy trong màn luyện chung. Mỗi từ là một màn với 2 bước, bước k của từ w là câu 2w+k
-// (server lưu từng bước là một câu: wb[2w] từ đơn, wb[2w+1] trong câu). Đạt bước 1 thì tự sang bước 2, xong bước 2 thì tự sang từ sau.
+// (server lưu từng bước là một câu: wb[2w] từ đơn, wb[2w+1] trong câu). Không bao giờ tự chuyển: anh bấm → (bước 1 → bước 2 → từ sau).
 const wbItem = (i = S.idx) => S.sess.settings.wb?.[i];
 const isWB = () => !!S.sess?.settings.wb;
 const wbN = () => S.items.length >> 1;
@@ -635,17 +634,24 @@ const wbSteps = i => [0, 1].map(k => {
   const q = (i & ~1) + k, done = wbStepDone(q);
   return `<button class="chip ${q === i ? "on" : done ? "ok" : ""}" data-step="${q}" ${q === i ? `aria-current="step"` : ""}>${done ? "✓ " : ""}Bước ${k + 1} · ${k ? "Đọc trong câu" : "Đọc từ đơn"}</button>`;
 }).join(`<span class="mute" aria-hidden="true">›</span>`);
-function wbAuto(q, t) {  // chấm xong: đạt thì tự chuyển bước / sang từ sau, chờ 1,6 giây cho anh kịp thấy điểm
-  if (!t.claude?.passed) return;
-  const w = wbW(q), lastW = w >= wbN() - 1, step2 = q % 2 === 0 && !wbPassed(q + 1) ? q + 1 : null;
-  S.autoMsg = step2 != null ? `Đạt ${fmt(t.claude.score)}! Sang bước 2: đọc trong câu...` : lastW ? "Xong từ cuối, đang tổng kết buổi..." : `Xong từ “${t.claude.word}”! Sang từ tiếp theo...`;
-  renderDock();
-  clearTimeout(S.autoT);
-  S.autoT = setTimeout(() => {
-    if (!S.autoMsg || !$("#runRoot") || S.idx !== q || Rec.active || S.phase) return;
-    S.autoMsg = null;
-    if (step2 != null) goTo(step2); else if (lastW) finishSession(); else goTo(wbLand(w + 1));
-  }, 1600);
+const wbPassMsg = (q, score) => `Đạt ${fmt(score)} điểm. Bấm R đọc lại, hoặc → ${q % 2 === 0 ? "sang bước 2: đọc trong câu" : wbW(q) >= wbN() - 1 ? "để tổng kết buổi" : "sang từ tiếp theo"}.`;
+function wbAuto(q, t) {  // chấm xong: đạt thì chỉ báo, KHÔNG tự chuyển. Anh tự bấm → khi muốn sang bước / từ khác
+  if (t.claude?.passed) toast(wbPassMsg(q, t.claude.score), "info");
+}
+const wbPassCount = q => (S.turns[q] || []).filter(t => t.claude?.passed).length;
+function wbAttempts(ts, cur) {  // mọi lần đọc của bước này trong buổi: bấm dòng xem điểm từng âm, ▶ nghe giọng lần đó
+  return `<div class="card wb-att"><div class="block-head">${ico("play")}<h3>Các lần đọc bước này</h3><span class="spacer"></span>
+    <button class="btn btn-sm" data-cmp title="Phát giọng mẫu, nghỉ 0,5 giây, rồi giọng anh ở lần đang xem"${cur?.wav ? "" : " disabled"}>${ico("speaker", 16)} So sánh</button></div>
+    <table class="tbl"><tbody>${ts.map((x, k) => `<tr class="click${x.id === cur?.id ? " hl" : ""}" data-att="${x.id}">
+      <td>Lần ${k + 1}</td><td><b class="c-${cls(x.claude?.score ?? x.pron)}">${fmt(x.claude?.score ?? x.pron)}</b></td>
+      <td>${x.claude?.passed ? `<span class="chip ok">Đạt</span>` : `<span class="chip">Chưa đạt</span>`}</td>
+      <td class="nowrap">${x.wav ? `<button class="btn btn-sm icon-btn" data-rec="${x.id}" aria-label="Nghe giọng lần ${k + 1}" title="Nghe giọng lần ${k + 1}">▶</button>` : ""}</td></tr>`).join("")}</tbody></table></div>`;
+}
+async function wbCompare() {  // giọng mẫu, nghỉ 0,5 giây, giọng anh ở lần đang xem
+  const q = S.idx, t = viewedTurn(q);
+  if (!t?.wav || !await playTTS(S.items[q])) return;
+  await new Promise(r => setTimeout(r, 500));
+  if (S.idx === q && $("#runRoot") && !Rec.active) Player.play("/api/recording/" + t.id);
 }
 const markWord = (text, word) => esc(text).replace(new RegExp(`\\b(${word.replace(/[^\w']/g, "")})\\b`, "gi"), "<mark>$1</mark>");
 function wbHint(it) {
@@ -664,7 +670,7 @@ function wbBlock(t) {
   const notes = phs.filter(p => (p.score ?? 100) < 60).map(p => `<li><b>/${esc(p.ipa)}/</b> ${fmt(p.score)} điểm: ${p.heard
     ? `anh đọc giống <b>/${esc(p.heard)}/</b>, cần đọc <b>/${esc(p.ipa)}/</b>` : "đọc chưa rõ âm này"}</li>`);
   const s = c.srs;
-  const st = c.wb === "word" ? (c.passed ? `<b>Đạt</b> (từ 85). Tự chuyển sang bước 2: đọc từ này trong câu.` : "Chưa đạt (cần từ 85). Nghe mẫu rồi bấm <kbd>R</kbd> đọc lại.")
+  const st = c.wb === "word" ? (c.passed ? `<b>Đạt</b> (từ 85). Bấm <kbd>R</kbd> đọc lại, hoặc <kbd>→</kbd> sang bước 2: đọc từ này trong câu.` : "Chưa đạt (cần từ 85). Nghe mẫu rồi bấm <kbd>R</kbd> đọc lại.")
     : c.need_word ? "Chưa đạt (cần từ 85), lượt này chưa tính. Đọc lại câu, hoặc bấm Bước 1 luyện từ đơn trước."
     : !s ? "Lần đọc lại trong buổi không đổi trạng thái của từ (mỗi buổi tính một lượt)."
     : s.status === "mastered" ? "<b>Đã đúng!</b> Từ này ra khỏi danh sách cần luyện. Nói sai lại thì sẽ tự mở lại."
@@ -707,9 +713,9 @@ SETUP.pairs = body => {
 
 // ============================================================ buổi luyện: một câu một màn
 // S.turns[q] = mọi lần nói của câu q (lần 1, lần 2...), S.view[q] = id lần đang xem.
-// dirty = có lượt nói mới từ lần tổng kết gần nhất (thoát buổi thì tự tổng kết); autoMsg/autoT = đang chờ tự chuyển bước (luyện từ)
+// dirty = có lượt nói mới từ lần tổng kết gần nhất (thoát buổi thì tự tổng kết)
 const S = { sess: null, items: [], planned: [], idx: 0, turns: {}, fixes: {}, dict: {}, view: {}, followups: {}, phase: null, phaseQ: -1, waitFollow: false,
-            dirty: false, autoMsg: null, autoT: 0 };
+            dirty: false };
 const isQA = () => !!MODES[S.sess.mode].qa;
 const isReview = () => S.sess.mode === "review";
 const REVIEW_KINDS = { a: ["Nói lại câu đúng", "Câu anh từng nói sai. Nói lại câu này cho đúng."],
@@ -731,7 +737,7 @@ const viewedTurn = q => { const ts = S.turns[q] || []; return ts.find(t => t.id 
 
 function loadSession(s) {
   S.sess = { id: s.id, mode: s.mode, topic: s.topic || "", settings: s.settings || {}, report: s.report || null, grammar_top: s.grammar_top || [] };
-  S.items = [...s.items]; S.planned = s.items; S.turns = {}; S.fixes = {}; S.dict = {}; S.view = {}; S.followups = {}; S.phase = null; S.dirty = false; S.autoMsg = null;
+  S.items = [...s.items]; S.planned = s.items; S.turns = {}; S.fixes = {}; S.dict = {}; S.view = {}; S.followups = {}; S.phase = null; S.dirty = false;
   for (const t of s.turns || []) {
     if (t.status === "dict") S.dict[t.q_idx] = t;
     else if (t.claude?.fix_of) (S.fixes[t.claude.fix_of] ||= []).push(t);  // lần nói lại câu đã sửa, không tính vào điểm buổi
@@ -795,6 +801,7 @@ function renderRun() {
     </div>
     <button class="mic" id="dMic" aria-label="Bắt đầu nói">${ico("mic", 28)}</button>
     <div class="dock-right">
+      <button class="btn${wb ? "" : " hidden"}" id="dModel" aria-label="Nghe mẫu" data-tip="Nghe mẫu (M)">${ico("speaker", 16)}<span class="lbl">Nghe mẫu</span></button>
       <button class="btn" id="dMine" aria-label="Nghe lại tôi nói" data-tip="Nghe lại tôi nói">${ico("play", 16)}<span class="lbl">Nghe lại tôi nói</span></button>
       <button class="btn" id="dNext" aria-label="Câu sau" data-tip="Câu sau (→)"><span class="lbl">Câu sau</span>${ico("right", 18)}</button>
       <button class="btn btn-ghost" id="dEnd" aria-label="Kết thúc buổi" data-tip="Kết thúc buổi">${ico("flag", 18)}<span class="lbl">Kết thúc buổi</span></button>
@@ -804,7 +811,8 @@ function renderRun() {
     $("#qListen").innerHTML = `${ico("speaker", 16)} Nghe mẫu`;
     $("#dAgain .lbl").textContent = "Đọc lại"; $("#dAgain").dataset.tip = "Đọc lại (R)"; $("#dAgain").setAttribute("aria-label", "Đọc lại");
     $("#dPrev .lbl").textContent = "Từ trước"; $("#dPrev").dataset.tip = "Từ trước (←)"; $("#dPrev").setAttribute("aria-label", "Từ trước");
-    $("#dMine").innerHTML = `${ico("speaker", 16)}<span class="lbl">Nghe mẫu</span>`; $("#dMine").dataset.tip = "Nghe mẫu"; $("#dMine").setAttribute("aria-label", "Nghe mẫu");
+    $("#dMine .lbl").textContent = "Nghe lại tôi đọc"; $("#dMine").dataset.tip = "Nghe lại tôi đọc (P)"; $("#dMine").setAttribute("aria-label", "Nghe lại tôi đọc");
+    $("#dModel").onclick = () => playTTS(S.items[S.idx]);
     $("#qSteps").onclick = e => { const b = e.target.closest("[data-step]"); if (b) goTo(+b.dataset.step); };
   }
   $("#runBack").onclick = exitRun;
@@ -814,15 +822,16 @@ function renderRun() {
   $("#dNext").onclick = goNext;
   $("#dAgain").onclick = () => { if (!Rec.active) doRecord(); };
   $("#dMic").onclick = doRecord;
-  $("#dMine").onclick = () => { if (wb) return playTTS(S.items[S.idx]); const t = viewedTurn(S.idx); if (t?.wav) Player.play("/api/recording/" + t.id); };
+  $("#dMine").onclick = () => { const t = viewedTurn(S.idx); if (t?.wav) Player.play("/api/recording/" + t.id); };
   $("#dEnd").onclick = finishSession;
-  $("#runKeys").onclick = () => toast(`Phím tắt khi luyện: Space nói / dừng · ← → ${wb ? "từ" : "câu"} trước / sau · R nói lại · Esc quay lại trang trước.`);
+  $("#runKeys").onclick = () => toast(`Phím tắt khi luyện: Space nói / dừng · ← → ${wb ? "từ trước / bước sau, từ sau · M nghe mẫu" : "câu trước / sau"} · P nghe lại giọng mình · R nói lại · Esc quay lại trang trước.`);
   $("#dots").onclick = e => { const d = e.target.closest(".dot"); if (d) goTo(+d.dataset.q); };
   $("#qHint").onclick = e => { const x = e.target.closest(".sent[data-q]"); if (x) goTo(+x.dataset.q); else if (e.target.closest("#dictCheck")) checkDict(); };
   $("#result").onclick = e => {
-    const b = e.target.closest("[data-att],[data-retry],[data-fix]");
+    const b = e.target.closest("[data-att],[data-retry],[data-fix],[data-cmp]");
     if (!b) return;
-    if (b.dataset.att) { S.view[S.idx] = +b.dataset.att; renderResult(); renderDock(); }
+    if (b.matches("[data-cmp]")) wbCompare();
+    else if (b.dataset.att) { S.view[S.idx] = +b.dataset.att; renderResult(); renderDock(); }
     else if (b.dataset.fix) recordTurn(+b.dataset.fix);
     else retryClaude(+b.dataset.retry);
   };
@@ -830,7 +839,7 @@ function renderRun() {
 
 function goTo(i, auto = false) {
   if (Rec.active || !S.sess || i < 0 || i >= S.items.length) return;
-  S.idx = i; S.autoMsg = null;
+  S.idx = i;
   setHash(`${runBase()}/${i + 1}`);
   const text = S.items[i];
   $("#qText").textContent = text;
@@ -900,7 +909,7 @@ const passageHtml = (cur = S.idx) => `<div class="passage">${S.items.map((s, q) 
 function renderDots() {
   if (S.sess.mode === "read" && $("#qHint")) $("#qHint").innerHTML = passageHtml();
   if (isWB()) {  // một chấm mỗi từ: xanh = xong 2 bước, vàng = xong bước 1, đỏ = đọc câu chưa đạt
-    $("#qSteps").innerHTML = wbSteps(S.idx);
+    $("#qSteps").innerHTML = wbSteps(S.idx) + `<span class="xs mute" style="margin-left:8px">Đạt ${wbPassCount(S.idx)}/3 lần trong buổi</span>`;
     const N = wbN();
     $("#runBar").style.width = (Array.from({ length: N }, (_, w) => wbPassed(2 * w + 1)).filter(Boolean).length * 100 / N) + "%";
     $("#dots").innerHTML = Array.from({ length: N }, (_, w) => {
@@ -928,7 +937,7 @@ function renderResult() {
     return;
   }
   const t = viewedTurn(S.idx), best = bestTurn(S.idx);
-  const tabs = ts.length > 1 ? `<div class="attempts"><span class="small mute">Các lần nói:</span>${ts.map((x, k) =>
+  const tabs = isWB() ? wbAttempts(ts, t) : ts.length > 1 ? `<div class="attempts"><span class="small mute">Các lần nói:</span>${ts.map((x, k) =>
     `<button class="chip ${x.id === t.id ? "on" : ""}" data-att="${x.id}">Lần ${k + 1} · ${x.status === "ok" ? fmt(turnScore(x)) : "ngắn"}${best && x.id === best.id ? " ★" : ""}</button>`).join("")}
     <span class="xs mute">★ lần cao nhất, dùng tính điểm buổi</span></div>` : "";
   box.innerHTML = tabs + turnHtml(t, { retry: true, review: isReview() && S.sess.settings.review[S.idx] });
@@ -937,12 +946,14 @@ function renderResult() {
 function renderDock() {
   if (!$("#dock")) return;
   const wb = isWB(), ts = S.turns[S.idx] || [], t = viewedTurn(S.idx), rec = S.phase === "rec";
-  const last = wb ? wbW() >= wbN() - 1 : S.idx >= S.items.length - 1;
+  const last = wb ? S.idx % 2 === 1 && wbW() >= wbN() - 1 : S.idx >= S.items.length - 1;
   $("#dPrev").disabled = rec || (wb ? wbW() === 0 : S.idx === 0);
   $("#dAgain").disabled = rec || !!S.phase || !ts.length;
-  $("#dMine").disabled = rec || (!wb && !t?.wav);
+  $("#dMine").disabled = rec || !t?.wav;
+  $("#dModel").disabled = rec;
   $("#dNext").disabled = rec || S.waitFollow;
-  const nextLbl = last ? "Tổng kết" : wb ? "Từ sau" : "Câu sau";
+  const nextLbl = last ? "Tổng kết" : wb ? (S.idx % 2 ? "Từ sau" : "Bước 2") : "Câu sau";
+  $("#dNext").classList.toggle("btn-primary", wb && wbStepDone(S.idx));  // đạt bước này: nút sang tiếp nổi bật
   $("#dNext").innerHTML = `<span class="lbl">${nextLbl}</span>${ico(last ? "check" : "right", 18)}`;
   $("#dNext").dataset.tip = last ? "Xem tổng kết buổi (→)" : nextLbl + " (→)";
   $("#dNext").setAttribute("aria-label", nextLbl);
@@ -959,11 +970,11 @@ function renderDock() {
       <span class="txt">Đang nghe, im ${S.sess.settings.whole ? 4 : 2} giây là tự dừng</span>`, `Đang nghe. Im ${S.sess.settings.whole ? 4 : 2} giây là tự dừng, hoặc bấm mic để dừng.`);
   } else if (S.phase === "azure") setState(`<span class="spin"></span><span class="txt">Đang chấm phát âm (Azure)...</span>`);
   else if (S.waitFollow) setState(`<span class="spin"></span><span class="txt">Claude đang viết câu nối tiếp...</span>`);
-  else if (S.autoMsg) setState(`<span class="spin"></span><span class="txt c-ok"><b>${esc(S.autoMsg)}</b></span>`);
   else if (t?.claude_status === "pending") setState(`<span class="spin"></span><span class="txt">Claude đang phân tích...</span>`, "Claude đang phân tích câu trả lời. Anh cứ sang câu tiếp.");
   else if (Player.playing) setState(`${ico("speaker", 16)}<span class="txt">Đang phát...</span>`);
+  else if (wb && t?.claude?.passed) setState(`<span class="txt c-ok"><b>${esc(wbPassMsg(S.idx, t.claude.score))}</b></span>`);
   else if (isListen() && !S.dict[S.idx]) setState(`<span class="txt mute">Gõ câu nghe được rồi Enter</span>`, "Nghe câu, gõ lại vào ô rồi bấm Enter. Kiểm tra xong mới nói lại được.");
-  else setState(`<span class="txt mute">${ts.length ? (last ? `${wb ? "Từ" : "Câu"} cuối: bấm Tổng kết` : `→ ${wb ? "từ" : "câu"} sau, R ${wb ? "đọc" : "nói"} lại`) : "Bấm mic hoặc Space để nói"}</span>`);
+  else setState(`<span class="txt mute">${ts.length ? (last ? `${wb ? "Từ" : "Câu"} cuối: bấm Tổng kết` : `→ ${wb ? (S.idx % 2 ? "từ sau" : "bước 2") : "câu sau"}, R ${wb ? "đọc" : "nói"} lại`) : "Bấm mic hoặc Space để nói"}</span>`);
 }
 
 const levels = [];
@@ -1065,7 +1076,7 @@ function maybeFollowup(qIdx, question, answer) {
 const goPrev = () => goTo(isWB() ? wbLand(wbW() - 1) : S.idx - 1);
 async function goNext() {
   if (Rec.active || S.waitFollow) return;
-  if (isWB()) return wbW() >= wbN() - 1 ? finishSession() : goTo(wbLand(wbW() + 1));
+  if (isWB()) return S.idx % 2 === 0 ? goTo(S.idx + 1) : wbW() >= wbN() - 1 ? finishSession() : goTo(wbLand(wbW() + 1));  // bước 1 → bước 2 cùng từ
   if (S.idx >= S.items.length - 1) return finishSession();
   const next = S.idx + 1, f = S.followups[next];
   if (f) {
@@ -1775,6 +1786,8 @@ document.addEventListener("keydown", e => {
   else if (e.key === "ArrowLeft") { e.preventDefault(); goPrev(); }
   else if (e.key === "ArrowRight") { e.preventDefault(); goNext(); }
   else if (e.key === "r" || e.key === "R") { if (!Rec.active && (S.turns[S.idx] || []).length) doRecord(); }
+  else if (e.key === "p" || e.key === "P") $("#dMine").click();  // nút tắt thì click() không chạy
+  else if ((e.key === "m" || e.key === "M") && isWB()) $("#dModel").click();
 });
 document.addEventListener("keyup", e => { if (e.code === "Space" && $("#runRoot") && !typing(e)) e.preventDefault(); });  // không để Space bấm luôn nút đang focus
 
